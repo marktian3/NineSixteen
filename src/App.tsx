@@ -12,6 +12,7 @@ import { CANVAS_HEIGHT, CANVAS_WIDTH, renderCompositeFrame } from './compositor'
 import { ScreenCropSelector } from './components/ScreenCropSelector';
 import { TimelineEditor } from './components/TimelineEditor';
 import { createDemoStreams, DemoStreamsController } from './demoStreams';
+import { IS_DEBUG_TELEMETRY, RecordingTelemetrySession } from './telemetry';
 import {
   AlertCircle,
   Camera,
@@ -124,6 +125,10 @@ export function App() {
   const camRecorderRef = useRef<MediaRecorder | null>(null);
   const recordStartPerfRef = useRef<number>(0);
   const recordedSegmentsLogRef = useRef<TimelineSegment[]>([]);
+  const telemetryRef = useRef<RecordingTelemetrySession | null>(null);
+  const [debugStatus, setDebugStatus] = useState<string | null>(
+    IS_DEBUG_TELEMETRY ? 'Ready' : null
+  );
 
   // Interactive canvas drag state (bubble move or split ratio drag)
   const canvasDragRef = useRef<{
@@ -423,11 +428,13 @@ export function App() {
   useEffect(() => {
     let rafId = 0;
 
-    const drawCurrentFrame = () => {
+    const drawCurrentFrame = (fromBackgroundWorker = false) => {
       const canvas = compositeCanvasRef.current;
       if (!canvas) return;
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
+
+      const t0 = IS_DEBUG_TELEMETRY ? performance.now() : 0;
 
       if (mode === 'live') {
         renderCompositeFrame(
@@ -438,6 +445,14 @@ export function App() {
           liveCamVideoRef.current,
           liveConfigRef.current
         );
+        if (IS_DEBUG_TELEMETRY) {
+          telemetryRef.current?.recordCompositorFrame({
+            drawMs: performance.now() - t0,
+            fromBackgroundWorker,
+            liveScreenVideo: liveScreenVideoRef.current,
+            liveCamVideo: liveCamVideoRef.current,
+          });
+        }
       } else {
         const sVid = editScreenVideoRef.current;
         const cVid = editCamVideoRef.current;
@@ -456,11 +471,14 @@ export function App() {
           cVid && cVid.videoWidth > 0 ? cVid : null,
           seg.config
         );
+        if (IS_DEBUG_TELEMETRY) {
+          telemetryRef.current?.recordEditCompositorFrame(sVid, cVid);
+        }
       }
     };
 
     const renderLoop = () => {
-      drawCurrentFrame();
+      drawCurrentFrame(false);
       rafId = requestAnimationFrame(renderLoop);
     };
 
@@ -485,11 +503,14 @@ export function App() {
 
     bgWorker.onmessage = () => {
       if (document.hidden) {
-        drawCurrentFrame();
+        drawCurrentFrame(true);
       }
     };
 
     const handleVisibilityChange = () => {
+      if (IS_DEBUG_TELEMETRY) {
+        telemetryRef.current?.recordVisibilityChange(document.hidden);
+      }
       if (document.hidden) {
         bgWorker.postMessage('start');
       } else {
@@ -552,6 +573,19 @@ export function App() {
         },
       ];
 
+      const telemetry = IS_DEBUG_TELEMETRY
+        ? new RecordingTelemetrySession(setDebugStatus)
+        : null;
+      telemetryRef.current = telemetry;
+      telemetry?.startRecording({
+        screenStream: activeScreenStream,
+        camStream: activeCamStream,
+        isRealScreen: isStreamLive(screenStreamRef.current),
+        isRealCam: isStreamLive(camStreamRef.current),
+        liveScreenVideo: liveScreenVideoRef.current,
+        liveCamVideo: liveCamVideoRef.current,
+      });
+
       let pendingStops = 0;
 
       const finalizeRecording = () => {
@@ -585,15 +619,24 @@ export function App() {
         setSegments(finalSegments);
         setSelectedSegmentId(finalSegments[0]?.id || null);
         setMode('edit');
+
+        void telemetry?.finalizeRecording({
+          liveScreenVideo: liveScreenVideoRef.current,
+          liveCamVideo: liveCamVideoRef.current,
+        });
       };
 
       // 1. Raw Screen Track Recorder (8 Mbps, 1000ms staggered timeslice)
       if (isStreamLive(activeScreenStream) && activeScreenStream) {
         const { recorder: sRec, mimeType } = createSafeRecorder(activeScreenStream, 8_000_000);
         screenMime = mimeType;
+        telemetry?.registerRecorder('screen', mimeType, 8_000_000);
         pendingStops += 1;
         sRec.ondataavailable = (e) => {
-          if (e.data && e.data.size > 0) screenChunks.push(e.data);
+          if (e.data && e.data.size > 0) {
+            screenChunks.push(e.data);
+            telemetry?.recordChunk('screen', e.data.size);
+          }
         };
         sRec.onstop = finalizeRecording;
         sRec.start(1000);
@@ -604,9 +647,13 @@ export function App() {
       if (isStreamLive(activeCamStream) && activeCamStream) {
         const { recorder: cRec, mimeType } = createSafeRecorder(activeCamStream, 4_500_000);
         camMime = mimeType;
+        telemetry?.registerRecorder('cam', mimeType, 4_500_000);
         pendingStops += 1;
         cRec.ondataavailable = (e) => {
-          if (e.data && e.data.size > 0) camChunks.push(e.data);
+          if (e.data && e.data.size > 0) {
+            camChunks.push(e.data);
+            telemetry?.recordChunk('cam', e.data.size);
+          }
         };
         cRec.onstop = finalizeRecording;
         cRec.start(1150);
@@ -638,6 +685,15 @@ export function App() {
       ref.current = null;
     });
   };
+
+  // Attach post-recording playback frame-gap telemetry when ?debug=1 is active
+  useEffect(() => {
+    if (!IS_DEBUG_TELEMETRY || mode !== 'edit') return;
+    return telemetryRef.current?.attachEditPlaybackInspector(
+      editScreenVideoRef.current,
+      editCamVideoRef.current
+    );
+  }, [mode, rawScreenUrl, rawCamUrl]);
 
   // Synchronized Dual-Track Playback in Edit Mode
   useEffect(() => {
@@ -946,11 +1002,21 @@ export function App() {
         {/* Left Sidebar: Branding, Layout Controls, Sources, and Primary Action */}
         <aside className="w-80 shrink-0 border-r border-zinc-800/80 bg-zinc-950/60 flex flex-col">
           {/* Sidebar Brand Header */}
-          <div className="h-13 shrink-0 px-4 border-b border-zinc-800/80 flex items-center gap-2.5">
-            <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-violet-600 to-fuchsia-600 flex items-center justify-center font-bold text-xs tracking-tighter">
-              9:16
+          <div className="h-13 shrink-0 px-4 border-b border-zinc-800/80 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-violet-600 to-fuchsia-600 flex items-center justify-center font-bold text-xs tracking-tighter">
+                9:16
+              </div>
+              <span className="font-semibold text-sm tracking-tight text-white">NineSixteen</span>
             </div>
-            <span className="font-semibold text-sm tracking-tight text-white">NineSixteen</span>
+            {IS_DEBUG_TELEMETRY && (
+              <span
+                title="Debug telemetry enabled (?debug=1) — writes to .debug/telemetry-latest.json"
+                className="px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/40 text-amber-300 text-[10px] font-mono truncate max-w-[140px]"
+              >
+                DBG: {debugStatus || 'On'}
+              </span>
+            )}
           </div>
 
           {/* Scrollable Controls */}
