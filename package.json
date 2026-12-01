@@ -10,7 +10,9 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@mediabunny/aac-encoder": "^1.66.5",
     "lucide-react": "^1.16.0",
+    "mediabunny": "^1.66.5",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },

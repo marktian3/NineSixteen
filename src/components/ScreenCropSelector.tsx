@@ -1,9 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { CropRect, LayoutPreset } from '../types';
+import { FrameImageSource } from '../compositor';
 import { Maximize2, Monitor, Smartphone } from 'lucide-react';
 
 interface ScreenCropSelectorProps {
-  screenVideo: HTMLVideoElement | null;
+  screenVideo: FrameImageSource | null;
+  getScreenSource?: () => FrameImageSource | null;
   crop: CropRect;
   layout: LayoutPreset;
   splitRatio: number;
@@ -11,6 +13,14 @@ interface ScreenCropSelectorProps {
   onChangeCrop: (nextCrop: CropRect) => void;
   onConnectRealScreen?: () => void;
   onDisableScreen?: () => void;
+}
+
+function getSourceDims(src: FrameImageSource | null): { w: number; h: number } {
+  if (!src) return { w: 0, h: 0 };
+  if (typeof HTMLVideoElement !== 'undefined' && src instanceof HTMLVideoElement) {
+    return { w: src.videoWidth, h: src.videoHeight };
+  }
+  return { w: src.width, h: src.height };
 }
 
 type DragMode = null | 'move' | 'nw' | 'ne' | 'sw' | 'se';
@@ -26,6 +36,7 @@ function isSameRect(a: CropRect, b: CropRect): boolean {
 
 export const ScreenCropSelector: React.FC<ScreenCropSelectorProps> = ({
   screenVideo,
+  getScreenSource,
   crop,
   layout,
   splitRatio,
@@ -43,11 +54,15 @@ export const ScreenCropSelector: React.FC<ScreenCropSelectorProps> = ({
     startCrop: CropRect;
   } | null>(null);
 
+  const getScreenSourceRef = useRef(getScreenSource);
+  getScreenSourceRef.current = getScreenSource;
+  const screenVideoPropRef = useRef(screenVideo);
+  screenVideoPropRef.current = screenVideo;
+
   // Calculate exact crop box that fills the vertical destination frame edge-to-edge
-  const srcAspect =
-    screenVideo && screenVideo.videoWidth > 0 && screenVideo.videoHeight > 0
-      ? screenVideo.videoWidth / screenVideo.videoHeight
-      : 16 / 9;
+  const activeSrc = getScreenSource ? getScreenSource() : screenVideo;
+  const { w: srcW, h: srcH } = getSourceDims(activeSrc);
+  const srcAspect = srcW > 0 && srcH > 0 ? srcW / srcH : 16 / 9;
 
   const destSlotAspect =
     layout === 'split-top-cam'
@@ -78,8 +93,12 @@ export const ScreenCropSelector: React.FC<ScreenCropSelectorProps> = ({
           const ctx = canvas.getContext('2d');
           if (ctx) {
             ctx.clearRect(0, 0, canvas.width, canvas.height);
-            if (screenVideo && screenVideo.videoWidth > 0) {
-              ctx.drawImage(screenVideo, 0, 0, canvas.width, canvas.height);
+            const currentSrc = getScreenSourceRef.current
+              ? getScreenSourceRef.current()
+              : screenVideoPropRef.current;
+            const { w, h } = getSourceDims(currentSrc);
+            if (currentSrc && w > 0 && h > 0) {
+              ctx.drawImage(currentSrc, 0, 0, canvas.width, canvas.height);
             } else {
               ctx.fillStyle = '#18181b';
               ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -91,7 +110,7 @@ export const ScreenCropSelector: React.FC<ScreenCropSelectorProps> = ({
     };
     rafId = requestAnimationFrame(renderPreview);
     return () => cancelAnimationFrame(rafId);
-  }, [screenVideo]);
+  }, []);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>, mode: DragMode) => {
     e.stopPropagation();

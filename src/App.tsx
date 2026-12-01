@@ -13,6 +13,7 @@ import { ScreenCropSelector } from './components/ScreenCropSelector';
 import { TimelineEditor } from './components/TimelineEditor';
 import { createDemoStreams, DemoStreamsController } from './demoStreams';
 import { IS_DEBUG_TELEMETRY, RecordingTelemetrySession } from './telemetry';
+import { WebCodecsDualPlayer, WebCodecsRecorderSession } from './webcodecsEngine';
 import {
   AlertCircle,
   Camera,
@@ -22,55 +23,6 @@ import {
 } from 'lucide-react';
 
 type StudioMode = 'live' | 'edit';
-
-/**
- * Safely creates a MediaRecorder for a given MediaStream, choosing a compatible
- * codec based on whether the stream includes audio tracks, and falling back to
- * the browser's default MediaRecorder config if a specific codec is rejected.
- */
-function createSafeRecorder(
-  stream: MediaStream,
-  videoBitsPerSecond = 5_000_000
-): { recorder: MediaRecorder; mimeType: string; ext: string } {
-  const hasAudio = stream.getAudioTracks().some((t) => t.readyState === 'live');
-
-  // Prefer hardware-accelerated H.264 (mp4) and fast real-time VP8 over CPU-heavy software VP9
-  const candidates = hasAudio
-    ? [
-        { mimeType: 'video/mp4;codecs=avc1,mp4a.40.2', ext: 'mp4' },
-        { mimeType: 'video/mp4', ext: 'mp4' },
-        { mimeType: 'video/webm;codecs=vp8,opus', ext: 'webm' },
-        { mimeType: 'video/webm;codecs=vp9,opus', ext: 'webm' },
-        { mimeType: 'video/webm', ext: 'webm' },
-      ]
-    : [
-        { mimeType: 'video/mp4;codecs=avc1', ext: 'mp4' },
-        { mimeType: 'video/mp4', ext: 'mp4' },
-        { mimeType: 'video/webm;codecs=vp8', ext: 'webm' },
-        { mimeType: 'video/webm;codecs=vp9', ext: 'webm' },
-        { mimeType: 'video/webm', ext: 'webm' },
-      ];
-
-  for (const c of candidates) {
-    if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(c.mimeType)) {
-      try {
-        const recorder = new MediaRecorder(stream, {
-          mimeType: c.mimeType,
-          videoBitsPerSecond,
-        });
-        return { recorder, mimeType: c.mimeType, ext: c.ext };
-      } catch {
-        // Continue to next candidate
-      }
-    }
-  }
-
-  // Fallback to default browser MediaRecorder with no options
-  const fallbackRecorder = new MediaRecorder(stream);
-  const actualMime = fallbackRecorder.mimeType || 'video/webm';
-  const ext = actualMime.includes('mp4') ? 'mp4' : 'webm';
-  return { recorder: fallbackRecorder, mimeType: actualMime, ext };
-}
 
 function isStreamLive(stream: MediaStream | null): boolean {
   if (!stream) return false;
@@ -90,12 +42,9 @@ export function App() {
   const [cameraDevices, setCameraDevices] = useState<MediaDeviceInfo[]>([]);
   const [selectedCamId, setSelectedCamId] = useState<string>('');
   const [isRecording, setIsRecording] = useState(false);
+  const [isStoppingRecording, setIsStoppingRecording] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
-
-  // Post-recording raw track URLs & timeline segments
-  const [rawScreenUrl, setRawScreenUrl] = useState<string | null>(null);
-  const [rawCamUrl, setRawCamUrl] = useState<string | null>(null);
 
   const [segments, setSegments] = useState<TimelineSegment[]>([]);
   const [selectedSegmentId, setSelectedSegmentId] = useState<string | null>(null);
@@ -107,22 +56,20 @@ export function App() {
   const [isExporting, setIsExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState(0);
 
-  // Hidden video elements for live streams and recorded playback
+  // Live MediaStream preview video elements (Edit mode uses WebCodecs CanvasSink with zero <video> DOM elements)
   const liveScreenVideoRef = useRef<HTMLVideoElement | null>(null);
   const liveCamVideoRef = useRef<HTMLVideoElement | null>(null);
-  const editScreenVideoRef = useRef<HTMLVideoElement | null>(null);
-  const editCamVideoRef = useRef<HTMLVideoElement | null>(null);
 
   // Main 9:16 composite canvas (1080x1920)
   const compositeCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  // MediaStreams & Recorders
+  // MediaStreams & WebCodecs Sessions
   const screenStreamRef = useRef<MediaStream | null>(null);
   const camStreamRef = useRef<MediaStream | null>(null);
   const demoControllerRef = useRef<DemoStreamsController | null>(null);
 
-  const screenRecorderRef = useRef<MediaRecorder | null>(null);
-  const camRecorderRef = useRef<MediaRecorder | null>(null);
+  const recorderSessionRef = useRef<WebCodecsRecorderSession | null>(null);
+  const editPlayerRef = useRef<WebCodecsDualPlayer | null>(null);
   const recordStartPerfRef = useRef<number>(0);
   const recordedSegmentsLogRef = useRef<TimelineSegment[]>([]);
   const telemetryRef = useRef<RecordingTelemetrySession | null>(null);
@@ -449,14 +396,11 @@ export function App() {
           telemetryRef.current?.recordCompositorFrame({
             drawMs: performance.now() - t0,
             fromBackgroundWorker,
-            liveScreenVideo: liveScreenVideoRef.current,
-            liveCamVideo: liveCamVideoRef.current,
           });
         }
       } else {
-        const sVid = editScreenVideoRef.current;
-        const cVid = editCamVideoRef.current;
-        const t = sVid?.currentTime || cVid?.currentTime || currentTimeRef.current;
+        const player = editPlayerRef.current;
+        const t = player ? player.getCurrentTime() : currentTimeRef.current;
         const curSegments = segmentsRef.current;
         const seg =
           curSegments.find((s) => t >= s.startTime && t <= s.endTime) ||
@@ -467,13 +411,10 @@ export function App() {
           ctx,
           CANVAS_WIDTH,
           CANVAS_HEIGHT,
-          sVid && sVid.videoWidth > 0 ? sVid : null,
-          cVid && cVid.videoWidth > 0 ? cVid : null,
+          player?.getScreenFrame() ?? null,
+          player?.getCamFrame() ?? null,
           seg.config
         );
-        if (IS_DEBUG_TELEMETRY) {
-          telemetryRef.current?.recordEditCompositorFrame(sVid, cVid);
-        }
       }
     };
 
@@ -541,10 +482,20 @@ export function App() {
     return () => window.clearInterval(interval);
   }, [isRecording]);
 
-  // Start Dual-Track Recording (Raw Screen + Raw Camera/Mic)
+  // Dispose any active WebCodecs sessions on unmount
+  useEffect(() => {
+    return () => {
+      void recorderSessionRef.current?.stop();
+      editPlayerRef.current?.dispose();
+    };
+  }, []);
+
+  // Start Dual-Track WebCodecs Recording (Raw Screen + Raw Camera/Mic with 1s forced keyframes)
   const handleStartRecording = async () => {
     try {
       setErrorBanner(null);
+      editPlayerRef.current?.dispose();
+      editPlayerRef.current = null;
 
       const activeScreenStream =
         isStreamLive(screenStreamRef.current) && screenStreamRef.current
@@ -555,12 +506,6 @@ export function App() {
         isStreamLive(camStreamRef.current) && camStreamRef.current
           ? camStreamRef.current
           : demoControllerRef.current?.camStream || null;
-
-      const screenChunks: BlobPart[] = [];
-      const camChunks: BlobPart[] = [];
-
-      let screenMime = 'video/webm';
-      let camMime = 'video/webm';
 
       recordStartPerfRef.current = performance.now();
       setRecordingSeconds(0);
@@ -586,83 +531,18 @@ export function App() {
         liveCamVideo: liveCamVideoRef.current,
       });
 
-      let pendingStops = 0;
+      const session = await WebCodecsRecorderSession.start({
+        screenStream: isStreamLive(activeScreenStream) ? activeScreenStream : null,
+        camStream: isStreamLive(activeCamStream) ? activeCamStream : null,
+        liveScreenVideo: liveScreenVideoRef.current,
+        liveCamVideo: liveCamVideoRef.current,
+        telemetry,
+      });
 
-      const finalizeRecording = () => {
-        pendingStops -= 1;
-        if (pendingStops > 0) return;
-
-        const totalDurationSec = (performance.now() - recordStartPerfRef.current) / 1000;
-        const finalDuration = Math.max(0.8, totalDurationSec);
-        const finalSegments = recordedSegmentsLogRef.current.map((s, idx, arr) =>
-          idx === arr.length - 1 ? { ...s, endTime: finalDuration } : s
-        );
-
-        if (screenChunks.length > 0) {
-          const sBlob = new Blob(screenChunks, { type: screenMime });
-          setRawScreenUrl(URL.createObjectURL(sBlob));
-        } else {
-          setRawScreenUrl(null);
-        }
-
-        if (camChunks.length > 0) {
-          const cBlob = new Blob(camChunks, { type: camMime });
-          setRawCamUrl(URL.createObjectURL(cBlob));
-        } else {
-          setRawCamUrl(null);
-        }
-
-        setDuration(finalDuration);
-        setTrimStart(0);
-        setTrimEnd(finalDuration);
-        setCurrentTime(0);
-        setSegments(finalSegments);
-        setSelectedSegmentId(finalSegments[0]?.id || null);
-        setMode('edit');
-
-        void telemetry?.finalizeRecording({
-          liveScreenVideo: liveScreenVideoRef.current,
-          liveCamVideo: liveCamVideoRef.current,
-        });
-      };
-
-      // 1. Raw Screen Track Recorder (8 Mbps, 1000ms staggered timeslice)
-      if (isStreamLive(activeScreenStream) && activeScreenStream) {
-        const { recorder: sRec, mimeType } = createSafeRecorder(activeScreenStream, 8_000_000);
-        screenMime = mimeType;
-        telemetry?.registerRecorder('screen', mimeType, 8_000_000);
-        pendingStops += 1;
-        sRec.ondataavailable = (e) => {
-          if (e.data && e.data.size > 0) {
-            screenChunks.push(e.data);
-            telemetry?.recordChunk('screen', e.data.size);
-          }
-        };
-        sRec.onstop = finalizeRecording;
-        sRec.start(1000);
-        screenRecorderRef.current = sRec;
-      }
-
-      // 2. Raw Camera + Mic Track Recorder (4.5 Mbps, 1150ms staggered timeslice)
-      if (isStreamLive(activeCamStream) && activeCamStream) {
-        const { recorder: cRec, mimeType } = createSafeRecorder(activeCamStream, 4_500_000);
-        camMime = mimeType;
-        telemetry?.registerRecorder('cam', mimeType, 4_500_000);
-        pendingStops += 1;
-        cRec.ondataavailable = (e) => {
-          if (e.data && e.data.size > 0) {
-            camChunks.push(e.data);
-            telemetry?.recordChunk('cam', e.data.size);
-          }
-        };
-        cRec.onstop = finalizeRecording;
-        cRec.start(1150);
-        camRecorderRef.current = cRec;
-      }
-
+      recorderSessionRef.current = session;
       setIsRecording(true);
     } catch (err) {
-      console.error('Failed to start recording:', err);
+      console.error('Failed to start WebCodecs recording:', err);
       setErrorBanner(
         err instanceof Error
           ? `Recording failed to start: ${err.message}`
@@ -672,88 +552,78 @@ export function App() {
     }
   };
 
-  const handleStopRecording = () => {
+  const handleStopRecording = async () => {
+    const session = recorderSessionRef.current;
+    if (!session || isStoppingRecording) return;
+
+    setIsStoppingRecording(true);
     setIsRecording(false);
-    [screenRecorderRef, camRecorderRef].forEach((ref) => {
-      try {
-        if (ref.current && ref.current.state !== 'inactive') {
-          ref.current.stop();
-        }
-      } catch (err) {
-        console.warn('Error stopping recorder:', err);
-      }
-      ref.current = null;
-    });
-  };
+    recorderSessionRef.current = null;
 
-  // Attach post-recording playback frame-gap telemetry when ?debug=1 is active
-  useEffect(() => {
-    if (!IS_DEBUG_TELEMETRY || mode !== 'edit') return;
-    return telemetryRef.current?.attachEditPlaybackInspector(
-      editScreenVideoRef.current,
-      editCamVideoRef.current
-    );
-  }, [mode, rawScreenUrl, rawCamUrl]);
+    try {
+      const { screenBlob, camBlob, durationSec } = await session.stop();
+      const telemetry = telemetryRef.current;
 
-  // Synchronized Dual-Track Playback in Edit Mode
-  useEffect(() => {
-    if (mode !== 'edit') return;
-    let rafId = 0;
-    let lastStateSync = 0;
-
-    const syncClock = (now: number) => {
-      const sVid = editScreenVideoRef.current;
-      const cVid = editCamVideoRef.current;
-      const primary = cVid || sVid;
-      if (primary && !primary.paused) {
-        const t = primary.currentTime;
-        if (now - lastStateSync >= 50) {
-          lastStateSync = now;
-          setCurrentTime(t);
-        }
-        if (t >= trimEnd) {
-          sVid?.pause();
-          cVid?.pause();
-          if (sVid) sVid.currentTime = trimStart;
-          if (cVid) cVid.currentTime = trimStart;
-          setCurrentTime(trimStart);
+      const player = await WebCodecsDualPlayer.create({
+        screenBlob,
+        camBlob,
+        telemetry,
+        onTimeUpdate: (t) => setCurrentTime(t),
+        onPlaybackEnded: (resetTo) => {
+          setCurrentTime(resetTo);
           setIsPlaying(false);
-        }
-      }
-      rafId = requestAnimationFrame(syncClock);
-    };
+        },
+      });
 
-    rafId = requestAnimationFrame(syncClock);
-    return () => cancelAnimationFrame(rafId);
-  }, [mode, trimStart, trimEnd]);
+      editPlayerRef.current = player;
+      const finalDuration = Math.max(0.8, player.getDuration() || durationSec);
+      const finalSegments = recordedSegmentsLogRef.current.map((s, idx, arr) =>
+        idx === arr.length - 1 ? { ...s, endTime: finalDuration } : s
+      );
+
+      setDuration(finalDuration);
+      setTrimStart(0);
+      setTrimEnd(finalDuration);
+      setCurrentTime(0);
+      setSegments(finalSegments);
+      setSelectedSegmentId(finalSegments[0]?.id || null);
+      setMode('edit');
+
+      void telemetry?.finalizeRecording({
+        liveScreenVideo: liveScreenVideoRef.current,
+        liveCamVideo: liveCamVideoRef.current,
+      });
+    } catch (err) {
+      console.error('Failed to finalize recording:', err);
+      setErrorBanner(
+        err instanceof Error
+          ? `Failed to finalize recording: ${err.message}`
+          : 'Failed to finalize recording.'
+      );
+    } finally {
+      setIsStoppingRecording(false);
+    }
+  };
 
   const handleSeek = useCallback(
     (time: number) => {
       const clamped = Math.max(0, Math.min(duration || 100, time));
       setCurrentTime(clamped);
-      if (editScreenVideoRef.current) editScreenVideoRef.current.currentTime = clamped;
-      if (editCamVideoRef.current) editCamVideoRef.current.currentTime = clamped;
+      void editPlayerRef.current?.seek(clamped);
     },
     [duration]
   );
 
   const handleTogglePlay = useCallback(async () => {
-    if (mode !== 'edit') return;
+    if (mode !== 'edit' || !editPlayerRef.current) return;
     if (isPlaying) {
-      editScreenVideoRef.current?.pause();
-      editCamVideoRef.current?.pause();
+      editPlayerRef.current.pause();
       setIsPlaying(false);
     } else {
-      if (currentTime >= trimEnd - 0.1 || currentTime < trimStart) {
-        handleSeek(trimStart);
-      }
-      await Promise.all([
-        editScreenVideoRef.current?.play().catch(() => {}),
-        editCamVideoRef.current?.play().catch(() => {}),
-      ]);
+      await editPlayerRef.current.play(currentTime, trimStart, trimEnd);
       setIsPlaying(true);
     }
-  }, [mode, isPlaying, currentTime, trimStart, trimEnd, handleSeek]);
+  }, [mode, isPlaying, currentTime, trimStart, trimEnd]);
 
   // Split segment at current playhead (Post-recording non-destructive edit)
   const handleSplitAtPlayhead = useCallback(() => {
@@ -797,80 +667,40 @@ export function App() {
     });
   }, []);
 
-  // Export Post-Edited Timeline to 1080x1920 Video
+  // Deterministic Offline Frame-by-Frame Export via WebCodecs (1080x1920 @ 30fps -> MP4)
   const handleExportEditedVideo = async () => {
-    if (!compositeCanvasRef.current || isExporting) return;
+    const player = editPlayerRef.current;
+    if (!player || isExporting) return;
+
     setIsExporting(true);
     setExportProgress(0);
-
-    editScreenVideoRef.current?.pause();
-    editCamVideoRef.current?.pause();
     setIsPlaying(false);
+    setErrorBanner(null);
 
-    handleSeek(trimStart);
-    await new Promise((r) => setTimeout(r, 150));
-
-    const stream = compositeCanvasRef.current.captureStream(30);
-
-    // Capture audio track from recorded camera/screen video if available
     try {
-      const cVid = editCamVideoRef.current as HTMLVideoElement & {
-        captureStream?: () => MediaStream;
-      };
-      if (cVid && typeof cVid.captureStream === 'function') {
-        const cStream = cVid.captureStream();
-        cStream
-          .getAudioTracks()
-          .filter((t) => t.readyState === 'live')
-          .forEach((t) => stream.addTrack(t));
-      }
-    } catch {
-      // Audio capture fallback ignored if not present
+      const { blob, ext } = await player.exportEditedVideo({
+        trimStart,
+        trimEnd,
+        segments,
+        fallbackConfig: liveConfig,
+        onProgress: setExportProgress,
+      });
+
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `NineSixteen-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.${ext}`;
+      a.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    } catch (err) {
+      console.error('Export failed:', err);
+      setErrorBanner(
+        err instanceof Error ? `Export failed: ${err.message}` : 'Video export failed.'
+      );
+    } finally {
+      setIsExporting(false);
+      setExportProgress(0);
     }
-
-    const chunks: BlobPart[] = [];
-    const { recorder, mimeType, ext } = createSafeRecorder(stream, 10_000_000);
-
-    recorder.ondataavailable = (e) => {
-      if (e.data && e.data.size > 0) chunks.push(e.data);
-    };
-
-    const exportPromise = new Promise<void>((resolve) => {
-      recorder.onstop = () => {
-        const blob = new Blob(chunks, { type: mimeType || 'video/webm' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `NineSixteen-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.${ext}`;
-        a.click();
-        resolve();
-      };
-    });
-
-    recorder.start(100);
-    await Promise.all([
-      editScreenVideoRef.current?.play().catch(() => {}),
-      editCamVideoRef.current?.play().catch(() => {}),
-    ]);
-
-    const exportLen = Math.max(0.5, trimEnd - trimStart);
-    const checkInterval = window.setInterval(() => {
-      const primary = editScreenVideoRef.current || editCamVideoRef.current;
-      const t = primary?.currentTime ?? trimEnd;
-      const prog = Math.min(1, Math.max(0, (t - trimStart) / exportLen));
-      setExportProgress(prog);
-
-      if (t >= trimEnd || primary?.ended) {
-        window.clearInterval(checkInterval);
-        editScreenVideoRef.current?.pause();
-        editCamVideoRef.current?.pause();
-        if (recorder.state !== 'inactive') recorder.stop();
-      }
-    }, 50);
-
-    await exportPromise;
-    setIsExporting(false);
-    setExportProgress(0);
   };
 
   // Keyboard shortcuts
@@ -960,25 +790,9 @@ export function App() {
 
   return (
     <div className="h-screen w-screen overflow-hidden flex flex-col bg-zinc-950 text-zinc-100">
-      {/* Hidden Video Elements for Raw Streams & Playback */}
+      {/* Hidden Video Elements for Live Raw MediaStream Capture Only */}
       <video ref={liveScreenVideoRef} muted playsInline className="hidden" />
       <video ref={liveCamVideoRef} muted playsInline className="hidden" />
-      {rawScreenUrl && (
-        <video
-          ref={editScreenVideoRef}
-          src={rawScreenUrl}
-          playsInline
-          className="hidden"
-          onLoadedMetadata={(e) => {
-            const d = e.currentTarget.duration;
-            if (Number.isFinite(d) && d > 0) {
-              setDuration(d);
-              setTrimEnd(d);
-            }
-          }}
-        />
-      )}
-      {rawCamUrl && <video ref={editCamVideoRef} src={rawCamUrl} playsInline className="hidden" />}
 
       {/* Error Banner if any */}
       {errorBanner && (
@@ -1143,7 +957,14 @@ export function App() {
           {/* Screen Box: Single Source of Truth for Screen Framing & Cropping (Demo fallback when !hasScreen) */}
           <ScreenCropSelector
             screenVideo={
-              mode === 'live' ? liveScreenVideoRef.current : editScreenVideoRef.current
+              mode === 'live'
+                ? liveScreenVideoRef.current
+                : (editPlayerRef.current?.getScreenFrame() ?? null)
+            }
+            getScreenSource={
+              mode === 'live'
+                ? () => liveScreenVideoRef.current
+                : () => editPlayerRef.current?.getScreenFrame() ?? null
             }
             crop={currentConfig.screenCrop}
             layout={currentConfig.layout}
@@ -1243,11 +1064,12 @@ export function App() {
               {!isRecording ? (
                 <button
                   type="button"
+                  disabled={isStoppingRecording}
                   onClick={handleStartRecording}
-                  className="w-full py-2.5 px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-semibold text-xs shadow-lg shadow-rose-600/25 flex items-center justify-center gap-2 transition cursor-pointer"
+                  className="w-full py-2.5 px-4 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-60 text-white font-semibold text-xs shadow-lg shadow-rose-600/25 flex items-center justify-center gap-2 transition cursor-pointer"
                 >
                   <CircleDot className="w-4 h-4 fill-current" />
-                  <span>Record</span>
+                  <span>{isStoppingRecording ? 'Finalizing...' : 'Record'}</span>
                 </button>
               ) : (
                 <button
@@ -1333,11 +1155,12 @@ export function App() {
           onTrimChange={(s, e) => {
             setTrimStart(s);
             setTrimEnd(e);
+            editPlayerRef.current?.setTrimBounds(s, e);
           }}
           onExportVideo={handleExportEditedVideo}
           onDiscardAndNewRecording={() => {
-            editScreenVideoRef.current?.pause();
-            editCamVideoRef.current?.pause();
+            editPlayerRef.current?.dispose();
+            editPlayerRef.current = null;
             setIsPlaying(false);
             setMode('live');
           }}

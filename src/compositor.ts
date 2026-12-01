@@ -3,19 +3,21 @@ import { BackgroundStyle, CropRect, SegmentConfig } from './types';
 export const CANVAS_WIDTH = 1080;
 export const CANVAS_HEIGHT = 1920;
 
-function getSourceDimensions(source: HTMLVideoElement | HTMLCanvasElement | null): {
+export type FrameImageSource = HTMLVideoElement | HTMLCanvasElement | OffscreenCanvas;
+
+function getSourceDimensions(source: FrameImageSource | null): {
   w: number;
   h: number;
 } {
   if (!source) return { w: 0, h: 0 };
-  if (source instanceof HTMLVideoElement) {
+  if (typeof HTMLVideoElement !== 'undefined' && source instanceof HTMLVideoElement) {
     return { w: source.videoWidth, h: source.videoHeight };
   }
   return { w: source.width, h: source.height };
 }
 
 function drawBackground(
-  ctx: CanvasRenderingContext2D,
+  ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
   w: number,
   h: number,
   style: BackgroundStyle
@@ -49,7 +51,7 @@ function drawBackground(
 }
 
 function drawRoundedRectPath(
-  ctx: CanvasRenderingContext2D,
+  ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
   x: number,
   y: number,
   w: number,
@@ -66,8 +68,8 @@ function drawRoundedRectPath(
  * Draws a webcam source inside destination rect (dx, dy, dw, dh) using center-cover + zoom/pan + mirror
  */
 function drawCameraCover(
-  ctx: CanvasRenderingContext2D,
-  camSource: HTMLVideoElement | HTMLCanvasElement | null,
+  ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
+  camSource: FrameImageSource | null,
   dx: number,
   dy: number,
   dw: number,
@@ -139,8 +141,8 @@ function drawCameraCover(
  * - 'contain-card': fits the window/region cleanly inside destination rect with subtle ambient backdrop & shadow
  */
 function drawScreenIntoRect(
-  ctx: CanvasRenderingContext2D,
-  screenSource: HTMLVideoElement | HTMLCanvasElement | null,
+  ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
+  screenSource: FrameImageSource | null,
   dx: number,
   dy: number,
   dw: number,
@@ -215,8 +217,8 @@ function drawScreenIntoRect(
  * Draws the floating circular or rounded webcam bubble (used in Format 2 & optionally Format 3)
  */
 function drawFloatingBubble(
-  ctx: CanvasRenderingContext2D,
-  camSource: HTMLVideoElement | HTMLCanvasElement | null,
+  ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
+  camSource: FrameImageSource | null,
   w: number,
   h: number,
   config: SegmentConfig
@@ -254,11 +256,11 @@ function drawFloatingBubble(
  * Main 9:16 composite renderer (1080x1920)
  */
 export function renderCompositeFrame(
-  ctx: CanvasRenderingContext2D,
+  ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
   w: number,
   h: number,
-  screenSource: HTMLVideoElement | HTMLCanvasElement | null,
-  camSource: HTMLVideoElement | HTMLCanvasElement | null,
+  screenSource: FrameImageSource | null,
+  camSource: FrameImageSource | null,
   config: SegmentConfig
 ) {
   ctx.clearRect(0, 0, w, h);
