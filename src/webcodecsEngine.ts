@@ -259,22 +259,18 @@ class LiveMicAudioRecorder {
     this.mediaStream = null;
     this.audioCtx = null;
 
-    const pcmDurationSec = this.totalSamples / sampleRate;
-    telemetry?.recordLiveAudioCaptureSummary({
-      captureMode: this.captureMode,
-      clockMaster: 'audiocontext',
-      sampleRate,
-      chunksCaptured: this.chunks.length,
-      totalSamples: this.totalSamples,
-      durationSec: Math.round(pcmDurationSec * 100) / 100,
-      audioClockVsPcmDeltaMs:
-        finalAudioClockSec !== null
-          ? Math.round((finalAudioClockSec - pcmDurationSec) * 1000)
-          : null,
-      peakLevel: Math.round(this.peakAbs * 10000) / 10000,
-    });
-
-    if (this.totalSamples <= 0) return null;
+    if (this.totalSamples <= 0) {
+      telemetry?.recordLiveAudioCaptureSummary({
+        captureMode: this.captureMode,
+        clockMaster: 'audiocontext',
+        sampleRate,
+        chunksCaptured: this.chunks.length,
+        totalSamples: 0,
+        durationSec: 0,
+        rawPeakLevel: 0,
+      });
+      return null;
+    }
 
     const merged = new AudioBuffer({
       length: this.totalSamples,
@@ -288,8 +284,98 @@ class LiveMicAudioRecorder {
       offset += chunk.length;
     }
     this.chunks = [];
+
+    const normStats = normalizeMonoSpeechBuffer(dest, sampleRate, this.peakAbs);
+    const pcmDurationSec = this.totalSamples / sampleRate;
+
+    telemetry?.recordLiveAudioCaptureSummary({
+      captureMode: this.captureMode,
+      clockMaster: 'audiocontext',
+      sampleRate,
+      chunksCaptured: Math.round(this.totalSamples / 128),
+      totalSamples: this.totalSamples,
+      durationSec: Math.round(pcmDurationSec * 100) / 100,
+      audioClockVsPcmDeltaMs:
+        finalAudioClockSec !== null
+          ? Math.round((finalAudioClockSec - pcmDurationSec) * 1000)
+          : null,
+      rawPeakLevel: Math.round(this.peakAbs * 10000) / 10000,
+      speechRefPeak: Math.round(normStats.refPeak * 10000) / 10000,
+      appliedGainScalar: Math.round(normStats.appliedGain * 100) / 100,
+      normalizedPeakLevel: Math.round(normStats.normalizedPeak * 10000) / 10000,
+    });
+
     return merged;
   }
+}
+
+/**
+ * Applies a single constant scalar gain across the recorded mono buffer so speech
+ * lands cleanly around -3.5 dBFS (~0.67) regardless of browser or microphone preamp,
+ * with a smooth soft-knee ceiling limiter above 0.85 to prevent clipping on transient peaks.
+ *
+ * Platform note: We intentionally keep `echoCancellation: false, noiseSuppression: false,
+ * autoGainControl: false` on `getUserMedia` to prevent WebRTC's dynamic AGC from progressively
+ * ducking voice volume over 15-30s. On macOS Firefox, disabling those flags bypasses CoreAudio's
+ * `VoiceProcessingIO` +30 dB preamp, exposing the MacBook Pro MEMS mic array's raw ~30 dB
+ * hardware pad (~0.0085 normal speech / ~0.016 loud speech vs ~0.35 on Chrome/USB mics).
+ * Measuring the 96th-percentile active 50ms window peak handles both raw MEMS levels and hot
+ * USB mics with one browser-agnostic formula while ignoring isolated keyboard/desk clicks.
+ */
+function normalizeMonoSpeechBuffer(
+  samples: Float32Array,
+  sampleRate: number,
+  rawPeak: number
+): { refPeak: number; appliedGain: number; normalizedPeak: number } {
+  const NOISE_GATE_FLOOR = 0.0022; // ~ -53 dBFS (ignore dead-silent room hiss)
+  const TARGET_PEAK = 0.67; // ~ -3.5 dBFS broadcast vocal target
+  const MAX_GAIN = 60; // ~ +35.5 dB maximum boost ceiling
+  const MIN_GAIN = 0.5;
+
+  const blockSize = Math.max(256, Math.round(sampleRate * 0.05)); // 50ms windows
+  const activeBlockPeaks: number[] = [];
+
+  for (let i = 0; i < samples.length; i += blockSize) {
+    const end = Math.min(samples.length, i + blockSize);
+    let blockMax = 0;
+    for (let j = i; j < end; j++) {
+      const a = Math.abs(samples[j]);
+      if (a > blockMax) blockMax = a;
+    }
+    if (blockMax >= NOISE_GATE_FLOOR) {
+      activeBlockPeaks.push(blockMax);
+    }
+  }
+
+  if (activeBlockPeaks.length === 0) {
+    return { refPeak: rawPeak, appliedGain: 1, normalizedPeak: rawPeak };
+  }
+
+  activeBlockPeaks.sort((a, b) => a - b);
+  const p96Idx = Math.min(
+    activeBlockPeaks.length - 1,
+    Math.floor(activeBlockPeaks.length * 0.96)
+  );
+  const refPeak = activeBlockPeaks[p96Idx];
+  const appliedGain = Math.max(MIN_GAIN, Math.min(MAX_GAIN, TARGET_PEAK / refPeak));
+
+  let normalizedPeak = 0;
+  const KNEE = 0.85;
+  const HEADROOM = 0.13; // Asymptotes smoothly at 0.98
+
+  for (let i = 0; i < samples.length; i++) {
+    let val = samples[i] * appliedGain;
+    const abs = Math.abs(val);
+    if (abs > KNEE) {
+      const sign = val < 0 ? -1 : 1;
+      val = sign * (KNEE + HEADROOM * Math.tanh((abs - KNEE) / HEADROOM));
+    }
+    samples[i] = val;
+    const outAbs = Math.abs(val);
+    if (outAbs > normalizedPeak) normalizedPeak = outAbs;
+  }
+
+  return { refPeak, appliedGain, normalizedPeak };
 }
 
 interface SingleVideoTrackRecorder {

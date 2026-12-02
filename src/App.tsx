@@ -320,6 +320,10 @@ export function App() {
           frameRate: { ideal: 60 },
           ...(cId ? { deviceId: { exact: cId } } : {}),
         },
+        // Keep WebRTC voice processing disabled so browser AGC/AEC never progressively ducks
+        // continuous speech over time. Note: on macOS Firefox this bypasses CoreAudio's +30 dB
+        // VoiceProcessingIO preamp, which `normalizeMonoSpeechBuffer` in webcodecsEngine.ts
+        // normalizes via a single constant scalar gain on finalize.
         audio: {
           echoCancellation: false,
           noiseSuppression: false,
@@ -449,9 +453,13 @@ export function App() {
         const abs = Math.abs(timeData[i]);
         if (abs > peak) peak = abs;
       }
-      // Perceptual curve so conversational speech (~0.08–0.5) shows clear visual movement
-      const normalized = Math.min(1, Math.pow(Math.min(1, peak * 1.8), 0.55));
-      smoothed = normalized > smoothed ? normalized : smoothed * 0.72;
+      // Logarithmic dBFS scale (-54 dBFS floor -> -10 dBFS full) so both raw un-boosted
+      // macOS MEMS mic signals (~-41 dBFS) and hot USB mics register naturally like OBS/Logic
+      const MIN_DB = -54;
+      const MAX_DB = -10;
+      const db = peak > 1e-5 ? 20 * Math.log10(peak) : -100;
+      const normalized = Math.max(0, Math.min(1, (db - MIN_DB) / (MAX_DB - MIN_DB)));
+      smoothed = normalized > smoothed ? normalized : smoothed * 0.75;
 
       if (micMeterBarRef.current) {
         micMeterBarRef.current.style.transform = `scaleX(${smoothed.toFixed(3)})`;
