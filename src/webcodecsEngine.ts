@@ -1,6 +1,5 @@
 import {
   ALL_FORMATS,
-  AudioBufferSink,
   AudioBufferSource,
   BlobSource,
   BufferTarget,
@@ -11,7 +10,6 @@ import {
   getFirstEncodableVideoCodec,
   Input,
   InputDisposedError,
-  MediaStreamAudioTrackSource,
   Mp4OutputFormat,
   Output,
   Quality,
@@ -19,7 +17,6 @@ import {
   VideoSample,
   VideoSampleSource,
   WebMOutputFormat,
-  WrappedAudioBuffer,
   WrappedCanvas,
 } from 'mediabunny';
 import { CANVAS_HEIGHT, CANVAS_WIDTH, FrameImageSource, renderCompositeFrame } from './compositor';
@@ -81,14 +78,190 @@ function createWorkerTicker(fps: number, onTick: () => void): { stop: () => void
 export interface RecordedTracksResult {
   screenBlob: Blob | null;
   camBlob: Blob | null;
+  audioBuffer: AudioBuffer | null;
   durationSec: number;
+}
+
+/**
+ * Cross-browser Live Microphone Recorder -> In-Memory `AudioBuffer`.
+ *
+ * Uses `AudioContext` + `AudioWorkletNode` (with `ScriptProcessorNode` fallback) while
+ * holding explicit strong references on `this` to prevent Firefox GC collection of
+ * `MediaStreamAudioSourceNode` (Mozilla Bug 934512) and avoiding WebCodecs Opus
+ * sample-rate rejections (e.g. 44.1 kHz hardware devices).
+ */
+class LiveMicAudioRecorder {
+  private audioCtx: AudioContext | null = null;
+  private mediaStream: MediaStream | null = null;
+  private sourceNode: MediaStreamAudioSourceNode | null = null;
+  private workletNode: AudioWorkletNode | null = null;
+  private scriptNode: ScriptProcessorNode | null = null;
+  private silentGain: GainNode | null = null;
+  private captureMode: 'audioworklet' | 'scriptprocessor' = 'audioworklet';
+
+  private chunks: Float32Array[] = [];
+  private totalSamples = 0;
+  private peakAbs = 0;
+  private stopped = false;
+
+  static async create(stream: MediaStream | null): Promise<LiveMicAudioRecorder | null> {
+    const aTrack = stream?.getAudioTracks().find((t) => t.readyState === 'live') || null;
+    if (!aTrack) return null;
+
+    const rec = new LiveMicAudioRecorder();
+    await rec.init(aTrack);
+    return rec;
+  }
+
+  private async init(audioTrack: MediaStreamTrack) {
+    const Ctx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const ctx = new Ctx();
+    if (ctx.state === 'suspended') {
+      await ctx.resume();
+    }
+
+    const mediaStream = new MediaStream([audioTrack]);
+    const sourceNode = ctx.createMediaStreamSource(mediaStream);
+    const silentGain = ctx.createGain();
+    silentGain.gain.value = 0;
+    silentGain.connect(ctx.destination);
+
+    this.audioCtx = ctx;
+    this.mediaStream = mediaStream;
+    this.sourceNode = sourceNode;
+    this.silentGain = silentGain;
+
+    const pushSamples = (samples: Float32Array) => {
+      if (this.stopped || samples.length === 0) return;
+      for (let i = 0; i < samples.length; i++) {
+        const v = Math.abs(samples[i]);
+        if (v > this.peakAbs) this.peakAbs = v;
+      }
+      this.chunks.push(samples);
+      this.totalSamples += samples.length;
+    };
+
+    if (ctx.audioWorklet && typeof ctx.audioWorklet.addModule === 'function') {
+      try {
+        const workletCode = `
+          class NineSixteenMicProcessor extends AudioWorkletProcessor {
+            process(inputs) {
+              const input = inputs[0];
+              const ch0 = input && input[0];
+              if (ch0 && ch0.length > 0) {
+                const copy = new Float32Array(ch0.length);
+                copy.set(ch0);
+                this.port.postMessage(copy, [copy.buffer]);
+              }
+              return true;
+            }
+          }
+          registerProcessor('ninesixteen-mic-processor', NineSixteenMicProcessor);
+        `;
+        const workletBlob = new Blob([workletCode], { type: 'application/javascript' });
+        const workletUrl = URL.createObjectURL(workletBlob);
+        try {
+          await ctx.audioWorklet.addModule(workletUrl);
+        } finally {
+          URL.revokeObjectURL(workletUrl);
+        }
+
+        const workletNode = new AudioWorkletNode(ctx, 'ninesixteen-mic-processor', {
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          channelCount: 1,
+        });
+        workletNode.port.onmessage = (e: MessageEvent<Float32Array>) => {
+          pushSamples(e.data);
+        };
+        sourceNode.connect(workletNode);
+        workletNode.connect(silentGain);
+        this.workletNode = workletNode;
+        this.captureMode = 'audioworklet';
+        return;
+      } catch (err) {
+        console.warn('[WebCodecsEngine] AudioWorklet fallback to ScriptProcessor:', err);
+      }
+    }
+
+    // Fallback for environments where Blob AudioWorklet modules are restricted
+    const scriptNode = ctx.createScriptProcessor(2048, 1, 1);
+    scriptNode.onaudioprocess = (e: AudioProcessingEvent) => {
+      const input = e.inputBuffer.getChannelData(0);
+      const copy = new Float32Array(input.length);
+      copy.set(input);
+      pushSamples(copy);
+    };
+    sourceNode.connect(scriptNode);
+    scriptNode.connect(silentGain);
+    this.scriptNode = scriptNode;
+    this.captureMode = 'scriptprocessor';
+  }
+
+  async stop(telemetry: RecordingTelemetrySession | null): Promise<AudioBuffer | null> {
+    if (this.stopped) return null;
+    this.stopped = true;
+
+    const sampleRate = this.audioCtx?.sampleRate || 48000;
+
+    try {
+      this.sourceNode?.disconnect();
+      if (this.workletNode) {
+        this.workletNode.port.onmessage = null;
+        this.workletNode.disconnect();
+      }
+      if (this.scriptNode) {
+        this.scriptNode.onaudioprocess = null;
+        this.scriptNode.disconnect();
+      }
+      this.silentGain?.disconnect();
+      if (this.audioCtx && this.audioCtx.state !== 'closed') {
+        await this.audioCtx.close();
+      }
+    } catch {
+      // ignore teardown errors
+    }
+
+    this.sourceNode = null;
+    this.workletNode = null;
+    this.scriptNode = null;
+    this.silentGain = null;
+    this.mediaStream = null;
+    this.audioCtx = null;
+
+    telemetry?.recordLiveAudioCaptureSummary({
+      captureMode: this.captureMode,
+      sampleRate,
+      chunksCaptured: this.chunks.length,
+      totalSamples: this.totalSamples,
+      durationSec: Math.round((this.totalSamples / sampleRate) * 100) / 100,
+      peakLevel: Math.round(this.peakAbs * 10000) / 10000,
+    });
+
+    if (this.totalSamples <= 0) return null;
+
+    const merged = new AudioBuffer({
+      length: this.totalSamples,
+      numberOfChannels: 1,
+      sampleRate,
+    });
+    const dest = merged.getChannelData(0);
+    let offset = 0;
+    for (const chunk of this.chunks) {
+      dest.set(chunk, offset);
+      offset += chunk.length;
+    }
+    this.chunks = [];
+    return merged;
+  }
 }
 
 interface SingleVideoTrackRecorder {
   output: Output<Mp4OutputFormat | WebMOutputFormat, BufferTarget>;
   target: BufferTarget;
   videoSource: VideoSampleSource;
-  audioSource: MediaStreamAudioTrackSource | null;
   mimeType: string;
   inFlight: number;
   pendingPromises: Set<Promise<void>>;
@@ -104,7 +277,9 @@ interface SingleVideoTrackRecorder {
 export class WebCodecsRecorderSession {
   private screenRec: SingleVideoTrackRecorder | null = null;
   private camRec: SingleVideoTrackRecorder | null = null;
+  private micRec: LiveMicAudioRecorder | null = null;
   private ticker: { stop: () => void } | null = null;
+  private telemetry: RecordingTelemetrySession | null = null;
   private startPerf = 0;
   private stopped = false;
 
@@ -125,10 +300,9 @@ export class WebCodecsRecorderSession {
     stream: MediaStream | null;
     videoEl: HTMLVideoElement | null;
     bitrate: number;
-    includeAudio: boolean;
     telemetry: RecordingTelemetrySession | null;
   }): Promise<SingleVideoTrackRecorder | null> {
-    const { kind, stream, videoEl, bitrate, includeAudio, telemetry } = params;
+    const { kind, stream, videoEl, bitrate, telemetry } = params;
     const vTrack = stream?.getVideoTracks().find((t) => t.readyState === 'live') || null;
     if (!vTrack || !videoEl) return null;
 
@@ -191,53 +365,12 @@ export class WebCodecsRecorderSession {
     });
 
     output.addVideoTrack(videoSource, { frameRate: LIVE_RECORD_FPS });
-
-    let audioSource: MediaStreamAudioTrackSource | null = null;
-    if (includeAudio && stream) {
-      const aTrack = stream.getAudioTracks().find((t) => t.readyState === 'live') || null;
-      if (aTrack) {
-        const audioSettings = aTrack.getSettings?.() || {};
-        const channels = Math.max(1, Math.min(2, audioSettings.channelCount || 1));
-        const sampleRate = audioSettings.sampleRate || 48000;
-
-        // Prefer native browser Opus during live capture for zero-overhead realtime audio encoding;
-        // Mp4OutputFormat and WebMOutputFormat both natively mux Opus.
-        const audioCodec = await getFirstEncodableAudioCodec(
-          useMp4 ? ['opus', 'aac'] : ['opus'],
-          {
-            numberOfChannels: channels,
-            sampleRate,
-            quality: new Quality({ bitrate: 128_000 }),
-          }
-        );
-
-        if (audioCodec) {
-          telemetry?.setAudioEncoderCodec(audioCodec);
-          audioSource = new MediaStreamAudioTrackSource(
-            aTrack as MediaStreamAudioTrack,
-            {
-              codec: audioCodec,
-              quality: new Quality({ bitrate: 128_000 }),
-            },
-            {
-              timestampBase: 'zero',
-            }
-          );
-          audioSource.errorPromise.catch((err) => {
-            console.warn('[WebCodecsEngine] Live audio track error:', err);
-          });
-          output.addAudioTrack(audioSource);
-        }
-      }
-    }
-
     await output.start();
 
     return {
       output,
       target,
       videoSource,
-      audioSource,
       mimeType: format.mimeType,
       inFlight: 0,
       pendingPromises: new Set(),
@@ -251,13 +384,14 @@ export class WebCodecsRecorderSession {
     liveCamVideo: HTMLVideoElement | null;
     telemetry: RecordingTelemetrySession | null;
   }) {
-    const [screenRec, camRec] = await Promise.all([
+    this.telemetry = params.telemetry;
+
+    const [screenRec, camRec, micRec] = await Promise.all([
       this.buildTrackRecorder({
         kind: 'screen',
         stream: params.screenStream,
         videoEl: params.liveScreenVideo,
         bitrate: 8_000_000,
-        includeAudio: false,
         telemetry: params.telemetry,
       }),
       this.buildTrackRecorder({
@@ -265,13 +399,14 @@ export class WebCodecsRecorderSession {
         stream: params.camStream,
         videoEl: params.liveCamVideo,
         bitrate: 4_500_000,
-        includeAudio: true,
         telemetry: params.telemetry,
       }),
+      LiveMicAudioRecorder.create(params.camStream),
     ]);
 
     this.screenRec = screenRec;
     this.camRec = camRec;
+    this.micRec = micRec;
     this.startPerf = performance.now();
 
     let frameIdx = 0;
@@ -340,7 +475,7 @@ export class WebCodecsRecorderSession {
 
   async stop(): Promise<RecordedTracksResult> {
     if (this.stopped) {
-      return { screenBlob: null, camBlob: null, durationSec: 0 };
+      return { screenBlob: null, camBlob: null, audioBuffer: null, durationSec: 0 };
     }
     this.stopped = true;
     this.ticker?.stop();
@@ -352,18 +487,19 @@ export class WebCodecsRecorderSession {
       if (!rec) return null;
       await Promise.allSettled(Array.from(rec.pendingPromises));
       rec.videoSource.close();
-      rec.audioSource?.close();
       await rec.output.finalize();
       if (!rec.target.buffer || rec.target.buffer.byteLength === 0) return null;
       return new Blob([rec.target.buffer], { type: rec.mimeType });
     };
 
-    const [screenBlob, camBlob] = await Promise.all([
+    const [screenBlob, camBlob, audioBuffer] = await Promise.all([
       finalizeOne(this.screenRec),
       finalizeOne(this.camRec),
+      this.micRec ? this.micRec.stop(this.telemetry) : Promise.resolve(null),
     ]);
+    this.micRec = null;
 
-    return { screenBlob, camBlob, durationSec };
+    return { screenBlob, camBlob, audioBuffer, durationSec };
   }
 }
 
@@ -379,7 +515,7 @@ export class WebCodecsDualPlayer {
   private camInput: Input | null = null;
   private screenSink: CanvasSink | null = null;
   private camSink: CanvasSink | null = null;
-  private audioSink: AudioBufferSink | null = null;
+  private audioBuffer: AudioBuffer | null = null;
 
   private screenFrame: FrameImageSource | null = null;
   private camFrame: FrameImageSource | null = null;
@@ -406,11 +542,13 @@ export class WebCodecsDualPlayer {
   static async create(params: {
     screenBlob: Blob | null;
     camBlob: Blob | null;
+    audioBuffer: AudioBuffer | null;
     telemetry: RecordingTelemetrySession | null;
     onTimeUpdate?: (timeSec: number) => void;
     onPlaybackEnded?: (resetTimeSec: number) => void;
   }): Promise<WebCodecsDualPlayer> {
     const player = new WebCodecsDualPlayer();
+    player.audioBuffer = params.audioBuffer;
     player.telemetry = params.telemetry;
     player.onTimeUpdate = params.onTimeUpdate;
     player.onPlaybackEnded = params.onPlaybackEnded;
@@ -456,14 +594,10 @@ export class WebCodecsDualPlayer {
           durationSec: cDur,
         });
       }
-
-      const aTrack = await this.camInput.getPrimaryAudioTrack();
-      if (aTrack && (await aTrack.canDecode())) {
-        this.audioSink = new AudioBufferSink(aTrack);
-      }
     }
 
-    this.durationSec = Math.max(0.5, sDur, cDur);
+    const aDur = this.audioBuffer?.duration || 0;
+    this.durationSec = Math.max(0.5, sDur, cDur, aDur);
     this.trimEndSec = this.durationSec;
 
     // Pre-decode frame at t=0 immediately so Edit mode opens without a blank flash
@@ -567,7 +701,7 @@ export class WebCodecsDualPlayer {
         ? trimStartSec
         : fromTimeSec;
 
-    if (!this.audioCtx && this.audioSink) {
+    if (!this.audioCtx && this.audioBuffer) {
       const Ctx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
@@ -583,6 +717,24 @@ export class WebCodecsDualPlayer {
     this.playStartMediaSec = startMedia;
     this.playStartClockSec = this.audioCtx ? this.audioCtx.currentTime : performance.now() / 1000;
     this.telemetry?.resetEditPlaybackContinuity();
+
+    // Schedule native sample-accurate AudioBuffer playback across [startMedia, trimEndSec]
+    if (this.audioBuffer && this.audioCtx && startMedia < this.audioBuffer.duration) {
+      const playDur = Math.max(
+        0,
+        Math.min(this.audioBuffer.duration - startMedia, trimEndSec - startMedia)
+      );
+      if (playDur > 0) {
+        const node = this.audioCtx.createBufferSource();
+        node.buffer = this.audioBuffer;
+        node.connect(this.audioCtx.destination);
+        this.activeAudioNodes.add(node);
+        node.onended = () => {
+          this.activeAudioNodes.delete(node);
+        };
+        node.start(this.playStartClockSec, startMedia, playDur);
+      }
+    }
 
     // Master playhead UI sync & trimEnd boundary watcher (20Hz React playhead update)
     this.clockTimer = window.setInterval(() => {
@@ -600,15 +752,12 @@ export class WebCodecsDualPlayer {
       }
     }, 40);
 
-    // Launch independent pre-decoded video & audio pumps synchronized to master clock
+    // Launch independent pre-decoded video pumps synchronized to master clock
     if (this.screenSink) {
       void this.pumpVideo('screen', this.screenSink, startMedia, trimEndSec, sessionId);
     }
     if (this.camSink) {
       void this.pumpVideo('cam', this.camSink, startMedia, trimEndSec, sessionId);
-    }
-    if (this.audioSink && this.audioCtx) {
-      void this.pumpAudio(this.audioSink, this.audioCtx, startMedia, trimEndSec, sessionId);
     }
   }
 
@@ -652,65 +801,6 @@ export class WebCodecsDualPlayer {
     } catch (err) {
       if (!(err instanceof InputDisposedError)) {
         console.warn(`[WebCodecsEngine] Video playback pump error (${kind}):`, err);
-      }
-    }
-  }
-
-  private async pumpAudio(
-    sink: AudioBufferSink,
-    ctx: AudioContext,
-    startMediaSec: number,
-    endMediaSec: number,
-    sessionId: number
-  ) {
-    try {
-      for await (const wrapped of sink.buffers(startMediaSec, endMediaSec)) {
-        if (this.disposed || !this.playing || sessionId !== this.playSessionId) {
-          break;
-        }
-
-        // Throttle pre-scheduling to ~1.5s ahead of current playback head
-        while (
-          this.playing &&
-          sessionId === this.playSessionId &&
-          wrapped.timestamp - this.getCurrentTime() > 1.5
-        ) {
-          await new Promise<void>((r) => window.setTimeout(r, 80));
-        }
-
-        if (this.disposed || !this.playing || sessionId !== this.playSessionId) {
-          break;
-        }
-
-        const bufEnd = wrapped.timestamp + wrapped.duration;
-        if (bufEnd <= startMediaSec) continue;
-
-        const node = ctx.createBufferSource();
-        node.buffer = wrapped.buffer;
-        node.connect(ctx.destination);
-        this.activeAudioNodes.add(node);
-        node.onended = () => {
-          this.activeAudioNodes.delete(node);
-        };
-
-        if (wrapped.timestamp < this.playStartMediaSec) {
-          const offset = Math.max(0, this.playStartMediaSec - wrapped.timestamp);
-          const playDur = Math.max(0, Math.min(wrapped.duration - offset, endMediaSec - this.playStartMediaSec));
-          if (playDur > 0) {
-            node.start(this.playStartClockSec, offset, playDur);
-          }
-        } else {
-          const when = this.playStartClockSec + (wrapped.timestamp - this.playStartMediaSec);
-          const maxDur = Math.max(0, endMediaSec - wrapped.timestamp);
-          const playDur = Math.min(wrapped.duration, maxDur);
-          if (playDur > 0) {
-            node.start(Math.max(ctx.currentTime, when), 0, playDur);
-          }
-        }
-      }
-    } catch (err) {
-      if (!(err instanceof InputDisposedError)) {
-        console.warn('[WebCodecsEngine] Audio playback pump error:', err);
       }
     }
   }
@@ -802,12 +892,17 @@ export class WebCodecsDualPlayer {
     output.addVideoTrack(canvasSource, { frameRate: EXPORT_FPS });
 
     let audioBufferSource: AudioBufferSource | null = null;
-    if (this.audioSink) {
+    const trimmedAudio = this.audioBuffer
+      ? sliceAudioBufferRange(this.audioBuffer, trimStart, trimEnd)
+      : null;
+
+    if (trimmedAudio) {
+      const exportAudioRate = 48000;
       const audioCodec = await getFirstEncodableAudioCodec(
         useMp4 ? ['aac', 'opus'] : ['opus'],
         {
           numberOfChannels: 1,
-          sampleRate: 48000,
+          sampleRate: exportAudioRate,
           quality: new Quality({ bitrate: 128_000 }),
         }
       );
@@ -816,6 +911,10 @@ export class WebCodecsDualPlayer {
           {
             codec: audioCodec,
             quality: new Quality({ bitrate: 128_000 }),
+            transform: {
+              sampleRate: exportAudioRate,
+              numberOfChannels: 1,
+            },
           },
           { startTimestamp: 0 }
         );
@@ -841,15 +940,10 @@ export class WebCodecsDualPlayer {
     let lastProgressUi = 0;
     const frameDur = 1 / EXPORT_FPS;
 
-    // Encode audio in parallel with deterministic video frame loop
+    // Encode resampled 48kHz audio track in parallel with deterministic video frame loop
     const audioPromise = (async () => {
-      if (!audioBufferSource || !this.audioSink) return;
-      for await (const wrapped of this.audioSink.buffers(trimStart, trimEnd)) {
-        const sliced = sliceWrappedAudioBuffer(wrapped, trimStart, trimEnd);
-        if (sliced) {
-          await audioBufferSource.add(sliced);
-        }
-      }
+      if (!audioBufferSource || !trimmedAudio) return;
+      await audioBufferSource.add(trimmedAudio);
       audioBufferSource.close();
     })();
 
@@ -924,7 +1018,7 @@ export class WebCodecsDualPlayer {
     this.camInput = null;
     this.screenSink = null;
     this.camSink = null;
-    this.audioSink = null;
+    this.audioBuffer = null;
     this.screenFrame = null;
     this.camFrame = null;
     if (this.audioCtx) {
@@ -934,29 +1028,24 @@ export class WebCodecsDualPlayer {
   }
 }
 
-function sliceWrappedAudioBuffer(
-  wrapped: WrappedAudioBuffer,
-  windowStartSec: number,
-  windowEndSec: number
+function sliceAudioBufferRange(
+  buffer: AudioBuffer,
+  startSec: number,
+  endSec: number
 ): AudioBuffer | null {
-  const { buffer, timestamp, duration } = wrapped;
   const sampleRate = buffer.sampleRate;
   const channels = buffer.numberOfChannels;
-
-  const startCutSec = Math.max(0, windowStartSec - timestamp);
-  const endCutSec = Math.max(0, timestamp + duration - windowEndSec);
-
-  if (startCutSec <= 0.0005 && endCutSec <= 0.0005) {
-    return buffer;
-  }
-
-  const startSample = Math.min(buffer.length, Math.round(startCutSec * sampleRate));
+  const startSample = Math.max(0, Math.min(buffer.length, Math.round(startSec * sampleRate)));
   const endSample = Math.max(
     startSample,
-    buffer.length - Math.round(endCutSec * sampleRate)
+    Math.min(buffer.length, Math.round(endSec * sampleRate))
   );
   const frameLength = endSample - startSample;
   if (frameLength <= 0) return null;
+
+  if (startSample === 0 && endSample === buffer.length) {
+    return buffer;
+  }
 
   const trimmed = new AudioBuffer({
     length: frameLength,

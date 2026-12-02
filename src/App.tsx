@@ -561,12 +561,13 @@ export function App() {
     recorderSessionRef.current = null;
 
     try {
-      const { screenBlob, camBlob, durationSec } = await session.stop();
+      const { screenBlob, camBlob, audioBuffer, durationSec } = await session.stop();
       const telemetry = telemetryRef.current;
 
       const player = await WebCodecsDualPlayer.create({
         screenBlob,
         camBlob,
+        audioBuffer,
         telemetry,
         onTimeUpdate: (t) => setCurrentTime(t),
         onPlaybackEnded: (resetTo) => {

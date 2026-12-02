@@ -97,7 +97,7 @@ export class RecordingTelemetrySession {
 
   private screenSourceMeta: Record<string, unknown> = {};
   private camSourceMeta: Record<string, unknown> = {};
-  private audioEncoderCodec: string | null = null;
+  private liveAudioSummary: Record<string, unknown> | null = null;
 
   private encoders: Record<'screen' | 'cam', EncoderTrackTelemetry | null> = {
     screen: null,
@@ -181,8 +181,8 @@ export class RecordingTelemetrySession {
     };
   }
 
-  setAudioEncoderCodec(codec: string | null) {
-    this.audioEncoderCodec = codec;
+  recordLiveAudioCaptureSummary(summary: Record<string, unknown>) {
+    this.liveAudioSummary = summary;
   }
 
   recordEncoderConfig(kind: 'screen' | 'cam', fullCodec: string) {
@@ -413,7 +413,7 @@ export class RecordingTelemetrySession {
       sources: {
         screen: this.screenSourceMeta,
         cam: this.camSourceMeta,
-        audioEncoderCodec: this.audioEncoderCodec,
+        liveAudioCapture: this.liveAudioSummary,
       },
       compositorMainThread: {
         rafTicks: this.rafTicks,
