@@ -149,6 +149,7 @@ export class RecordingTelemetrySession {
       readyState: cTrack?.readyState || null,
       settings: cTrack?.getSettings?.() || null,
       constraints: cTrack?.getConstraints?.() || null,
+      audioLabel: aTrack?.label || null,
       audioSettings: aTrack?.getSettings?.() || null,
       videoElementWidth: params.liveCamVideo?.videoWidth || 0,
       videoElementHeight: params.liveCamVideo?.videoHeight || 0,

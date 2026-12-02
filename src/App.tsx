@@ -19,6 +19,7 @@ import {
   Camera,
   CircleDot,
   FlipHorizontal,
+  Mic,
   Square,
 } from 'lucide-react';
 
@@ -40,7 +41,11 @@ export function App() {
   const [hasScreen, setHasScreen] = useState(false);
   const [hasCam, setHasCam] = useState(false);
   const [cameraDevices, setCameraDevices] = useState<MediaDeviceInfo[]>([]);
+  const [micDevices, setMicDevices] = useState<MediaDeviceInfo[]>([]);
   const [selectedCamId, setSelectedCamId] = useState<string>('');
+  const [selectedMicId, setSelectedMicId] = useState<string>('');
+  const [micStreamEpoch, setMicStreamEpoch] = useState<number>(0);
+  const micMeterBarRef = useRef<HTMLDivElement | null>(null);
   const [isRecording, setIsRecording] = useState(false);
   const [isStoppingRecording, setIsStoppingRecording] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
@@ -223,98 +228,145 @@ export function App() {
     attachDemoScreen();
   };
 
-  // Helper to identify built-in MacBook / FaceTime camera
+  // Helpers to identify built-in MacBook / FaceTime camera & MacBook microphone
   const isBuiltInMacCamera = (label: string) => /macbook|facetime|built-in/i.test(label);
+  const isBuiltInMacMic = (label: string) => /macbook|built-in/i.test(label);
 
-  // Enumerate, deduplicate (e.g. duplicate Continuity Camera entries), and sort MacBook camera first
-  const refreshCameraDevices = useCallback(async (): Promise<MediaDeviceInfo[]> => {
-    if (!navigator.mediaDevices?.enumerateDevices) return [];
+  // Enumerate, deduplicate (e.g. duplicate Continuity Camera/Mic entries), and sort MacBook hardware first
+  const refreshMediaDevices = useCallback(async (): Promise<{
+    cameras: MediaDeviceInfo[];
+    mics: MediaDeviceInfo[];
+  }> => {
+    if (!navigator.mediaDevices?.enumerateDevices) return { cameras: [], mics: [] };
     try {
       const devices = await navigator.mediaDevices.enumerateDevices();
-      const rawVideoInputs = devices.filter((d) => d.kind === 'videoinput');
 
-      // Deduplicate cameras that share the exact same label (e.g. duplicate "Mark's iPhone Camera")
-      const seenLabels = new Set<string>();
-      const uniqueInputs: MediaDeviceInfo[] = [];
-      for (const dev of rawVideoInputs) {
-        const normLabel = dev.label.trim().toLowerCase();
-        if (normLabel) {
-          if (seenLabels.has(normLabel)) continue;
-          seenLabels.add(normLabel);
+      const dedupeAndSort = (
+        list: MediaDeviceInfo[],
+        isPreferred: (label: string) => boolean
+      ): MediaDeviceInfo[] => {
+        const seenLabels = new Set<string>();
+        const unique: MediaDeviceInfo[] = [];
+        for (const dev of list) {
+          if (dev.deviceId === 'default' || dev.deviceId === 'communications') continue;
+          const normLabel = dev.label.trim().toLowerCase();
+          if (normLabel) {
+            if (seenLabels.has(normLabel)) continue;
+            seenLabels.add(normLabel);
+          }
+          unique.push(dev);
         }
-        uniqueInputs.push(dev);
-      }
+        // If filtering out 'default' left nothing (unlikely), fall back to raw list
+        const finalUnique = unique.length > 0 ? unique : list;
+        finalUnique.sort((a, b) => {
+          const aPref = isPreferred(a.label) ? 0 : 1;
+          const bPref = isPreferred(b.label) ? 0 : 1;
+          return aPref - bPref;
+        });
+        return finalUnique;
+      };
 
-      // Sort so MacBook Pro / FaceTime camera is always first in the dropdown
-      uniqueInputs.sort((a, b) => {
-        const aMac = isBuiltInMacCamera(a.label) ? 0 : 1;
-        const bMac = isBuiltInMacCamera(b.label) ? 0 : 1;
-        return aMac - bMac;
-      });
+      const uniqueCams = dedupeAndSort(
+        devices.filter((d) => d.kind === 'videoinput'),
+        isBuiltInMacCamera
+      );
+      const uniqueMics = dedupeAndSort(
+        devices.filter((d) => d.kind === 'audioinput'),
+        isBuiltInMacMic
+      );
 
-      setCameraDevices(uniqueInputs);
-      return uniqueInputs;
+      setCameraDevices(uniqueCams);
+      setMicDevices(uniqueMics);
+      return { cameras: uniqueCams, mics: uniqueMics };
     } catch {
       // Ignore enumeration errors before permission grant
-      return [];
+      return { cameras: [], mics: [] };
     }
   }, []);
 
   useEffect(() => {
-    refreshCameraDevices();
-    navigator.mediaDevices?.addEventListener?.('devicechange', refreshCameraDevices);
-    return () => {
-      navigator.mediaDevices?.removeEventListener?.('devicechange', refreshCameraDevices);
+    void refreshMediaDevices();
+    const onChange = () => {
+      void refreshMediaDevices();
     };
-  }, [refreshCameraDevices]);
+    navigator.mediaDevices?.addEventListener?.('devicechange', onChange);
+    return () => {
+      navigator.mediaDevices?.removeEventListener?.('devicechange', onChange);
+    };
+  }, [refreshMediaDevices]);
 
-  const startCameraStream = async (deviceId?: string) => {
+  const startCameraStream = async (camDeviceId?: string, micDeviceId?: string) => {
     setErrorBanner(null);
     try {
-      // If no specific deviceId was requested, prefer the MacBook Pro camera if already known
-      let targetDeviceId = deviceId;
-      if (!targetDeviceId) {
-        const existingDevices = await refreshCameraDevices();
-        const macCam = existingDevices.find((d) => isBuiltInMacCamera(d.label));
-        if (macCam?.deviceId) {
-          targetDeviceId = macCam.deviceId;
+      let targetCamId = camDeviceId;
+      let targetMicId = micDeviceId;
+
+      if (!targetCamId || !targetMicId) {
+        const existing = await refreshMediaDevices();
+        if (!targetCamId) {
+          const macCam = existing.cameras.find((d) => isBuiltInMacCamera(d.label));
+          if (macCam?.deviceId) targetCamId = macCam.deviceId;
+        }
+        if (!targetMicId) {
+          const macMic = existing.mics.find((d) => isBuiltInMacMic(d.label));
+          if (macMic?.deviceId) targetMicId = macMic.deviceId;
         }
       }
 
-      const buildConstraints = (id?: string): MediaStreamConstraints => ({
+      const buildConstraints = (cId?: string, mId?: string): MediaStreamConstraints => ({
         video: {
           width: { ideal: 1280 },
           height: { ideal: 720 },
           frameRate: { ideal: 60 },
-          ...(id ? { deviceId: { exact: id } } : {}),
+          ...(cId ? { deviceId: { exact: cId } } : {}),
         },
         audio: {
           echoCancellation: false,
           noiseSuppression: false,
           autoGainControl: false,
+          ...(mId ? { deviceId: { exact: mId } } : {}),
         },
       });
 
-      let stream = await navigator.mediaDevices.getUserMedia(buildConstraints(targetDeviceId));
+      let stream = await navigator.mediaDevices.getUserMedia(
+        buildConstraints(targetCamId, targetMicId)
+      );
 
-      // Now that permission is granted, refresh labels and check if macOS defaulted to iPhone instead of MacBook
-      const updatedDevices = await refreshCameraDevices();
-      const macCam = updatedDevices.find((d) => isBuiltInMacCamera(d.label));
-      const openedTrackLabel = stream.getVideoTracks()[0]?.label || '';
+      // Now that permission is granted, refresh labels and check if macOS defaulted to Continuity iPhone Camera OR iPhone Mic
+      const updated = await refreshMediaDevices();
+      const macCam = updated.cameras.find((d) => isBuiltInMacCamera(d.label));
+      const macMic = updated.mics.find((d) => isBuiltInMacMic(d.label));
 
-      if (
-        !deviceId &&
-        macCam?.deviceId &&
-        !isBuiltInMacCamera(openedTrackLabel) &&
-        stream.getVideoTracks()[0]?.getSettings()?.deviceId !== macCam.deviceId
-      ) {
-        // Switch from Continuity Camera to MacBook Pro Camera automatically
+      const openedCamLabel = stream.getVideoTracks()[0]?.label || '';
+      const openedMicLabel = stream.getAudioTracks()[0]?.label || '';
+
+      const needCamSwitch =
+        !camDeviceId &&
+        Boolean(macCam?.deviceId) &&
+        !isBuiltInMacCamera(openedCamLabel) &&
+        stream.getVideoTracks()[0]?.getSettings()?.deviceId !== macCam?.deviceId;
+
+      const needMicSwitch =
+        !micDeviceId &&
+        Boolean(macMic?.deviceId) &&
+        !isBuiltInMacMic(openedMicLabel) &&
+        stream.getAudioTracks()[0]?.getSettings()?.deviceId !== macMic?.deviceId;
+
+      if (needCamSwitch || needMicSwitch) {
+        const nextCamId = needCamSwitch
+          ? macCam!.deviceId
+          : targetCamId || stream.getVideoTracks()[0]?.getSettings()?.deviceId;
+        const nextMicId = needMicSwitch
+          ? macMic!.deviceId
+          : targetMicId || stream.getAudioTracks()[0]?.getSettings()?.deviceId;
+
         stream.getTracks().forEach((t) => t.stop());
-        stream = await navigator.mediaDevices.getUserMedia(buildConstraints(macCam.deviceId));
-        targetDeviceId = macCam.deviceId;
+        stream = await navigator.mediaDevices.getUserMedia(buildConstraints(nextCamId, nextMicId));
+        targetCamId = nextCamId;
+        targetMicId = nextMicId;
       }
 
-      // Stop previous camera stream tracks if switching cameras
+      // Stop previous camera/mic stream tracks if switching devices
       camStreamRef.current?.getTracks().forEach((t) => t.stop());
 
       camStreamRef.current = stream;
@@ -323,25 +375,101 @@ export function App() {
         await liveCamVideoRef.current.play().catch(() => {});
       }
 
-      const activeDeviceId =
-        stream.getVideoTracks()[0]?.getSettings()?.deviceId || targetDeviceId || '';
-      // Match to deduplicated dropdown option (by deviceId or label)
-      const matchedDropdownDevice =
-        updatedDevices.find((d) => d.deviceId === activeDeviceId) ||
-        updatedDevices.find(
+      const activeCamId =
+        stream.getVideoTracks()[0]?.getSettings()?.deviceId || targetCamId || '';
+      const matchedCam =
+        updated.cameras.find((d) => d.deviceId === activeCamId) ||
+        updated.cameras.find(
           (d) =>
             d.label &&
             d.label.trim().toLowerCase() ===
               (stream.getVideoTracks()[0]?.label || '').trim().toLowerCase()
         );
 
-      setSelectedCamId(matchedDropdownDevice?.deviceId || activeDeviceId);
+      const activeMicId =
+        stream.getAudioTracks()[0]?.getSettings()?.deviceId || targetMicId || '';
+      const matchedMic =
+        updated.mics.find((d) => d.deviceId === activeMicId) ||
+        updated.mics.find(
+          (d) =>
+            d.label &&
+            d.label.trim().toLowerCase() ===
+              (stream.getAudioTracks()[0]?.label || '').trim().toLowerCase()
+        );
+
+      setSelectedCamId(matchedCam?.deviceId || activeCamId);
+      setSelectedMicId(matchedMic?.deviceId || activeMicId);
       setHasCam(true);
+      setMicStreamEpoch((n) => n + 1);
     } catch (err) {
-      console.warn('Webcam selection cancelled or failed:', err);
+      console.warn('Webcam/mic selection cancelled or failed:', err);
       setErrorBanner('Could not access camera/microphone. Check browser permissions.');
     }
   };
+
+  // Zero-re-render Live Microphone Level Meter (updates DOM bar directly via ref)
+  useEffect(() => {
+    if (!hasCam || mode !== 'live') {
+      if (micMeterBarRef.current) {
+        micMeterBarRef.current.style.transform = 'scaleX(0)';
+      }
+      return;
+    }
+
+    const aTrack = camStreamRef.current?.getAudioTracks().find((t) => t.readyState === 'live');
+    if (!aTrack) return;
+
+    const Ctx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const ctx = new Ctx();
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+    }
+
+    // Persistent references inside effect scope so Firefox GC never collects the source node
+    const meterStream = new MediaStream([aTrack]);
+    const sourceNode = ctx.createMediaStreamSource(meterStream);
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 256;
+    const silentGain = ctx.createGain();
+    silentGain.gain.value = 0;
+
+    sourceNode.connect(analyser);
+    analyser.connect(silentGain);
+    silentGain.connect(ctx.destination);
+
+    const timeData = new Float32Array(analyser.fftSize);
+    let smoothed = 0;
+
+    const timer = window.setInterval(() => {
+      analyser.getFloatTimeDomainData(timeData);
+      let peak = 0;
+      for (let i = 0; i < timeData.length; i++) {
+        const abs = Math.abs(timeData[i]);
+        if (abs > peak) peak = abs;
+      }
+      // Perceptual curve so conversational speech (~0.08–0.5) shows clear visual movement
+      const normalized = Math.min(1, Math.pow(Math.min(1, peak * 1.8), 0.55));
+      smoothed = normalized > smoothed ? normalized : smoothed * 0.72;
+
+      if (micMeterBarRef.current) {
+        micMeterBarRef.current.style.transform = `scaleX(${smoothed.toFixed(3)})`;
+      }
+    }, 60);
+
+    return () => {
+      window.clearInterval(timer);
+      try {
+        sourceNode.disconnect();
+        analyser.disconnect();
+        silentGain.disconnect();
+        void ctx.close().catch(() => {});
+      } catch {
+        // ignore
+      }
+    };
+  }, [hasCam, mode, micStreamEpoch]);
 
   // Start/Stop Webcam + Mic (falls back to Demo camera when turned Off)
   const handleToggleCam = async () => {
@@ -351,6 +479,7 @@ export function App() {
       camStreamRef.current = null;
       setHasCam(false);
       setSelectedCamId('');
+      setSelectedMicId('');
       attachDemoCam();
       return;
     }
@@ -1013,9 +1142,9 @@ export function App() {
                 <select
                   value={selectedCamId}
                   onChange={(e) => {
-                    const nextId = e.target.value;
-                    setSelectedCamId(nextId);
-                    startCameraStream(nextId);
+                    const nextCamId = e.target.value;
+                    setSelectedCamId(nextCamId);
+                    void startCameraStream(nextCamId, selectedMicId || undefined);
                   }}
                   className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1.5 text-xs text-zinc-200 focus:outline-none focus:border-violet-500"
                 >
@@ -1026,6 +1155,45 @@ export function App() {
                   ))}
                 </select>
               )}
+
+              {/* Microphone Selector + Live Input Level Meter */}
+              <div className="space-y-1.5 pt-1 border-t border-zinc-800/60">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="flex items-center gap-1.5 text-zinc-400">
+                    <Mic className="w-3 h-3 text-emerald-400" />
+                    <span>Microphone</span>
+                  </span>
+                </div>
+
+                {micDevices.length > 0 && (
+                  <select
+                    value={selectedMicId}
+                    onChange={(e) => {
+                      const nextMicId = e.target.value;
+                      setSelectedMicId(nextMicId);
+                      void startCameraStream(selectedCamId || undefined, nextMicId);
+                    }}
+                    className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1.5 text-xs text-zinc-200 focus:outline-none focus:border-violet-500"
+                  >
+                    {micDevices.map((dev, idx) => (
+                      <option key={dev.deviceId || idx} value={dev.deviceId}>
+                        {dev.label || `Microphone ${idx + 1}`}
+                      </option>
+                    ))}
+                  </select>
+                )}
+
+                <div
+                  title="Live microphone input level"
+                  className="h-1.5 w-full rounded-full bg-zinc-950 border border-zinc-800/90 overflow-hidden"
+                >
+                  <div
+                    ref={micMeterBarRef}
+                    style={{ transform: 'scaleX(0)' }}
+                    className="h-full w-full origin-left bg-gradient-to-r from-emerald-500 via-emerald-400 to-amber-400 transition-transform duration-75"
+                  />
+                </div>
+              </div>
 
               <div className="space-y-1">
                 <div className="flex justify-between text-xs">
