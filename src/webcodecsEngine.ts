@@ -102,6 +102,8 @@ class LiveMicAudioRecorder {
   private chunks: Float32Array[] = [];
   private totalSamples = 0;
   private peakAbs = 0;
+  private capturing = false;
+  private startCtxTime = 0;
   private stopped = false;
 
   static async create(stream: MediaStream | null): Promise<LiveMicAudioRecorder | null> {
@@ -134,7 +136,7 @@ class LiveMicAudioRecorder {
     this.silentGain = silentGain;
 
     const pushSamples = (samples: Float32Array) => {
-      if (this.stopped || samples.length === 0) return;
+      if (!this.capturing || this.stopped || samples.length === 0) return;
       for (let i = 0; i < samples.length; i++) {
         const v = Math.abs(samples[i]);
         if (v > this.peakAbs) this.peakAbs = v;
@@ -200,11 +202,37 @@ class LiveMicAudioRecorder {
     this.captureMode = 'scriptprocessor';
   }
 
+  /**
+   * Latches `t = 0` on the live `AudioContext` hardware clock at the exact instant
+   * video recording begins, eliminating startup A/V offset.
+   */
+  beginCapture() {
+    if (!this.audioCtx || this.stopped) return;
+    this.startCtxTime = this.audioCtx.currentTime;
+    this.capturing = true;
+  }
+
+  /**
+   * Returns elapsed seconds on the `AudioContext` sample clock so video frame
+   * timestamps stay mathematically locked to recorded PCM samples with zero crystal drift.
+   */
+  getClockTimeSec(): number | null {
+    if (!this.audioCtx || !this.capturing || this.audioCtx.state !== 'running') {
+      return null;
+    }
+    return Math.max(0, this.audioCtx.currentTime - this.startCtxTime);
+  }
+
   async stop(telemetry: RecordingTelemetrySession | null): Promise<AudioBuffer | null> {
     if (this.stopped) return null;
     this.stopped = true;
+    this.capturing = false;
 
     const sampleRate = this.audioCtx?.sampleRate || 48000;
+    const finalAudioClockSec =
+      this.audioCtx && this.startCtxTime > 0
+        ? Math.max(0, this.audioCtx.currentTime - this.startCtxTime)
+        : null;
 
     try {
       this.sourceNode?.disconnect();
@@ -231,12 +259,18 @@ class LiveMicAudioRecorder {
     this.mediaStream = null;
     this.audioCtx = null;
 
+    const pcmDurationSec = this.totalSamples / sampleRate;
     telemetry?.recordLiveAudioCaptureSummary({
       captureMode: this.captureMode,
+      clockMaster: 'audiocontext',
       sampleRate,
       chunksCaptured: this.chunks.length,
       totalSamples: this.totalSamples,
-      durationSec: Math.round((this.totalSamples / sampleRate) * 100) / 100,
+      durationSec: Math.round(pcmDurationSec * 100) / 100,
+      audioClockVsPcmDeltaMs:
+        finalAudioClockSec !== null
+          ? Math.round((finalAudioClockSec - pcmDurationSec) * 1000)
+          : null,
       peakLevel: Math.round(this.peakAbs * 10000) / 10000,
     });
 
@@ -407,9 +441,14 @@ export class WebCodecsRecorderSession {
     this.screenRec = screenRec;
     this.camRec = camRec;
     this.micRec = micRec;
+
+    // Latch t=0 simultaneously across both AudioContext and performance.now() fallback
+    this.micRec?.beginCapture();
     this.startPerf = performance.now();
 
-    let frameIdx = 0;
+    let lastTimestampSec = -0.0001;
+    let lastWallPerf = this.startPerf;
+    let lastAudioClockSec: number | null = null;
     const frameDuration = 1 / LIVE_RECORD_FPS;
 
     const captureOne = (
@@ -458,11 +497,30 @@ export class WebCodecsRecorderSession {
 
     const onTick = () => {
       if (this.stopped) return;
-      const elapsedSec = (performance.now() - this.startPerf) / 1000;
-      // Ensure strictly monotonic timestamps
-      const minMonotonic = frameIdx * 0.0001;
-      const ts = Math.max(minMonotonic, elapsedSec);
-      frameIdx += 1;
+      const nowPerf = performance.now();
+      const wallDeltaSec = Math.max(0, (nowPerf - lastWallPerf) / 1000);
+      lastWallPerf = nowPerf;
+
+      const audioSec = this.micRec?.getClockTimeSec() ?? null;
+      let candidateSec: number;
+
+      if (
+        audioSec !== null &&
+        (lastAudioClockSec === null || audioSec > lastAudioClockSec || wallDeltaSec < 0.25)
+      ) {
+        // Primary: locked 1:1 to AudioContext hardware sample clock
+        candidateSec = audioSec;
+        lastAudioClockSec = audioSec;
+      } else if (lastTimestampSec < 0) {
+        // Fallback when mic is disabled: wall-clock elapsed
+        candidateSec = (nowPerf - this.startPerf) / 1000;
+      } else {
+        // Continuity fallback if audio device is unplugged mid-recording
+        candidateSec = lastTimestampSec + wallDeltaSec;
+      }
+
+      const ts = Math.max(lastTimestampSec + 0.0001, candidateSec);
+      lastTimestampSec = ts;
 
       captureOne('screen', this.screenRec, params.liveScreenVideo, ts);
       captureOne('cam', this.camRec, params.liveCamVideo, ts);
