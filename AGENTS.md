@@ -38,16 +38,18 @@
    - Enabling `autoGainControl: true` and `echoCancellation: true` on `getUserMedia` (especially alongside `getDisplayMedia({ audio: true })` on macOS) causes WebRTC's AGC/AEC to treat continuous speech as steady interference and progressively attenuate microphone volume over 15–30s.
 8. **macOS Firefox Raw MEMS Mic Headroom (~30 dB Pad):**
    - On macOS Firefox, setting `echoCancellation: false, noiseSuppression: false, autoGainControl: false` bypasses CoreAudio's `VoiceProcessingIO` ~`+30 dB` preamp, exposing the MacBook Pro MEMS mic array's raw padded signal (~`0.0085` / `-41 dBFS` normal speech vs. ~`0.35` on Chrome or external USB mics).
-   - Compensate without browser-sniffing by measuring active-speech window peaks (e.g. 96th-percentile 50ms block peak) and applying a single constant scalar gain + soft-knee ceiling limiter (`normalizeMonoSpeechBuffer`), and use a logarithmic dBFS scale on live UI level meters.
-9. **Firefox `MediaStreamAudioSourceNode` Garbage Collection (Mozilla Bug 934512):**
-   - If `audioCtx.createMediaStreamSource(stream)` or its input `MediaStream` is stored only in a local variable inside an `async` function, Firefox's cycle collector can sweep the native source node mid-session, silencing `AudioWorkletNode` / `ScriptProcessorNode` / `AnalyserNode`. Always retain explicit references to `AudioContext`, `MediaStream`, `sourceNode`, processor/worklet node, and a `0`-gain sink connected to `destination` until teardown.
-10. **Audio Sample-Rate & Codec Constraints Across Browsers:**
+   - Compensate without browser-sniffing by measuring active-speech window peaks (e.g. 96th-percentile 50ms block peak) and applying a single constant scalar gain + soft-knee ceiling limiter (`normalizeMonoSpeechBuffer`), and use an auto-ranging dBFS envelope (`fftSize = 2048` ~`43ms` window) on live UI level meters so both raw MEMS mics and hot USB mics bounce across a natural visual range without missing syllable peaks.
+9. **`AudioContext` Autoplay Gesture Expiry Across `await getUserMedia()`:**
+   - Waiting on a `getUserMedia()` permission prompt consumes the browser's transient user-gesture activation, causing `new AudioContext()` / `ctx.resume()` created afterward inside `useEffect` to remain stuck in `'suspended'` state (yielding all-zero `AnalyserNode` reads). Create/resume `AudioContext` synchronously inside the click/change handler *before* awaiting `getUserMedia()`.
+10. **Firefox `MediaStreamAudioSourceNode` Garbage Collection (Mozilla Bug 934512):**
+    - If `audioCtx.createMediaStreamSource(stream)` or its input `MediaStream` is stored only in a local variable inside an `async` function, Firefox's cycle collector can sweep the native source node mid-session, silencing `AudioWorkletNode` / `ScriptProcessorNode` / `AnalyserNode`. Always retain explicit references to `AudioContext`, `MediaStream`, `sourceNode`, processor/worklet node, and a `0`-gain sink connected to `destination` until teardown.
+11. **Audio Sample-Rate & Codec Constraints Across Browsers:**
     - Firefox omits `sampleRate` in `audioTrack.getSettings()`, and macOS audio hardware frequently runs at `44,100 Hz`.
     - WebCodecs `Opus` strictly rejects `44,100 Hz` (accepts `8/12/16/24/48 kHz` only), WebM containers reject raw PCM (`pcm-s16`), and Firefox desktop disables native WebCodecs `AAC` encoding.
     - Resampling to `48,000 Hz` on export (`transform: { sampleRate: 48000 }`) and lazy-loading a WASM AAC encoder (`@mediabunny/aac-encoder`) only when `!(await canEncodeAudio('aac'))` allows universal `.mp4` (`H.264 + AAC`) export across Chrome, Safari, Firefox, and Electron.
-11. **Hardware Clock Alignment (Preventing A/V Drift):**
+12. **Hardware Clock Alignment (Preventing A/V Drift):**
     - CPU monotonic time (`performance.now()`) and soundcard sample clocks (`AudioContext.currentTime`) can sit on separate crystals and drift over long recordings or with Bluetooth/USB audio devices. Initializing `AudioContext` + `AudioWorklet` before latching `t = 0` and stamping live video frames from `AudioContext.currentTime` keeps video PTS locked 1:1 to recorded audio samples.
-12. **macOS Continuity Camera & Microphone Defaults:**
+13. **macOS Continuity Camera & Microphone Defaults:**
     - When an iPhone is nearby, macOS frequently defaults both `videoinput` and `audioinput` to Continuity Camera / Continuity Microphone (and can expose duplicate device entries). Enumerating, deduplicating by normalized label, and preferring built-in `MacBook` / `FaceTime` camera and `MacBook` microphone avoids accidentally capturing audio from a phone across the room.
 
 ---

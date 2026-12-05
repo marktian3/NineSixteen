@@ -46,6 +46,7 @@ export function App() {
   const [selectedMicId, setSelectedMicId] = useState<string>('');
   const [micStreamEpoch, setMicStreamEpoch] = useState<number>(0);
   const micMeterBarRef = useRef<HTMLDivElement | null>(null);
+  const meterAudioCtxRef = useRef<AudioContext | null>(null);
   const [isRecording, setIsRecording] = useState(false);
   const [isStoppingRecording, setIsStoppingRecording] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
@@ -297,6 +298,23 @@ export function App() {
 
   const startCameraStream = async (camDeviceId?: string, micDeviceId?: string) => {
     setErrorBanner(null);
+
+    // Create/resume the meter AudioContext synchronously inside the user-gesture turn
+    // BEFORE awaiting getUserMedia (whose permission prompt expires transient activation).
+    try {
+      const Ctx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (!meterAudioCtxRef.current || meterAudioCtxRef.current.state === 'closed') {
+        meterAudioCtxRef.current = new Ctx();
+      }
+      if (meterAudioCtxRef.current.state === 'suspended') {
+        void meterAudioCtxRef.current.resume().catch(() => {});
+      }
+    } catch {
+      // ignore if Web Audio unavailable
+    }
+
     try {
       let targetCamId = camDeviceId;
       let targetMicId = micDeviceId;
@@ -426,16 +444,26 @@ export function App() {
     const Ctx =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    const ctx = new Ctx();
+    if (!meterAudioCtxRef.current || meterAudioCtxRef.current.state === 'closed') {
+      meterAudioCtxRef.current = new Ctx();
+    }
+    const ctx = meterAudioCtxRef.current;
     if (ctx.state === 'suspended') {
       void ctx.resume().catch(() => {});
     }
+
+    const resumeOnGesture = () => {
+      if (ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
+      }
+    };
+    window.addEventListener('pointerdown', resumeOnGesture, { passive: true });
 
     // Persistent references inside effect scope so Firefox GC never collects the source node
     const meterStream = new MediaStream([aTrack]);
     const sourceNode = ctx.createMediaStreamSource(meterStream);
     const analyser = ctx.createAnalyser();
-    analyser.fftSize = 256;
+    analyser.fftSize = 2048; // ~43ms window at 48kHz so 50ms polling never misses syllable peaks
     const silentGain = ctx.createGain();
     silentGain.gain.value = 0;
 
@@ -445,34 +473,66 @@ export function App() {
 
     const timeData = new Float32Array(analyser.fftSize);
     let smoothed = 0;
+    let noiseFloor = 0.0016;
+    let rollingSpeechPeak = 0.011;
 
     const timer = window.setInterval(() => {
+      if (ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
+      }
+
       analyser.getFloatTimeDomainData(timeData);
       let peak = 0;
       for (let i = 0; i < timeData.length; i++) {
         const abs = Math.abs(timeData[i]);
         if (abs > peak) peak = abs;
       }
-      // Logarithmic dBFS scale (-54 dBFS floor -> -10 dBFS full) so both raw un-boosted
-      // macOS MEMS mic signals (~-41 dBFS) and hot USB mics register naturally like OBS/Logic
-      const MIN_DB = -54;
-      const MAX_DB = -10;
-      const db = peak > 1e-5 ? 20 * Math.log10(peak) : -100;
-      const normalized = Math.max(0, Math.min(1, (db - MIN_DB) / (MAX_DB - MIN_DB)));
-      smoothed = normalized > smoothed ? normalized : smoothed * 0.75;
+
+      // Auto-ranging dB envelope: tracks ambient noise floor downward quickly (upward very slowly)
+      // and tracks the mic's speech ceiling dynamically so both raw padded macOS MEMS mics
+      // (~0.0085 speech) and hot USB mics (~0.35 speech) bounce naturally across 40–90%.
+      if (peak > 0.0001) {
+        if (peak < noiseFloor) {
+          noiseFloor = noiseFloor * 0.85 + peak * 0.15;
+        } else if (peak < noiseFloor * 2.0) {
+          noiseFloor = noiseFloor * 0.992 + peak * 0.008;
+        }
+      }
+
+      const gateThreshold = Math.max(0.0022, noiseFloor * 2.2);
+      let target = 0;
+
+      if (peak > gateThreshold) {
+        if (peak > rollingSpeechPeak) {
+          rollingSpeechPeak = rollingSpeechPeak * 0.35 + peak * 0.65;
+        } else {
+          rollingSpeechPeak = Math.max(gateThreshold * 4, rollingSpeechPeak * 0.996);
+        }
+
+        const floorDb = 20 * Math.log10(gateThreshold);
+        const ceilDb = Math.max(floorDb + 8, 20 * Math.log10(rollingSpeechPeak * 1.15));
+        const curDb = 20 * Math.log10(peak);
+        const ratio = Math.max(0, Math.min(1, (curDb - floorDb) / (ceilDb - floorDb)));
+        target = 0.14 + 0.86 * ratio;
+      } else {
+        rollingSpeechPeak = Math.max(gateThreshold * 4, rollingSpeechPeak * 0.998);
+      }
+
+      smoothed = target > smoothed ? smoothed * 0.25 + target * 0.75 : smoothed * 0.72;
+      if (smoothed < 0.01) smoothed = 0;
 
       if (micMeterBarRef.current) {
         micMeterBarRef.current.style.transform = `scaleX(${smoothed.toFixed(3)})`;
       }
-    }, 60);
+    }, 50);
 
     return () => {
       window.clearInterval(timer);
+      window.removeEventListener('pointerdown', resumeOnGesture);
       try {
         sourceNode.disconnect();
         analyser.disconnect();
         silentGain.disconnect();
-        void ctx.close().catch(() => {});
       } catch {
         // ignore
       }
@@ -619,11 +679,15 @@ export function App() {
     return () => window.clearInterval(interval);
   }, [isRecording]);
 
-  // Dispose any active WebCodecs sessions on unmount
+  // Dispose any active WebCodecs / Web Audio sessions on unmount
   useEffect(() => {
     return () => {
       void recorderSessionRef.current?.stop();
       editPlayerRef.current?.dispose();
+      if (meterAudioCtxRef.current && meterAudioCtxRef.current.state !== 'closed') {
+        void meterAudioCtxRef.current.close().catch(() => {});
+        meterAudioCtxRef.current = null;
+      }
     };
   }, []);
 
