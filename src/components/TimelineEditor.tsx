@@ -122,7 +122,7 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
             title="Split segment at playhead so you can switch layout/crop here (Shortcut: S)"
           >
             <Scissors className="w-3.5 h-3.5 text-violet-400" />
-            <span>Split at Playhead</span>
+            <span>Split</span>
             <kbd className="ml-1 px-1.5 py-0.5 text-[10px] bg-zinc-900 text-zinc-400 rounded border border-zinc-700">
               S
             </kbd>
