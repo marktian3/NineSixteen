@@ -1,6 +1,8 @@
 import React, { useMemo } from 'react';
 import { LAYOUT_META, LayoutPreset, TimelineSegment } from '../types';
+import { VoiceIsolationMode } from '../audioCleanup';
 import {
+  AudioLines,
   Download,
   Film,
   Loader2,
@@ -30,6 +32,9 @@ interface TimelineEditorProps {
   onChangeSegmentLayout: (segmentId: string, layout: LayoutPreset) => void;
   onTrimChange: (start: number, end: number) => void;
   onExportVideo: () => void;
+  hasVoiceIsolation?: boolean;
+  voiceIsolationMode?: VoiceIsolationMode;
+  onChangeVoiceIsolationMode?: (mode: VoiceIsolationMode) => void;
   onDiscardAndNewRecording: () => void;
 }
 
@@ -66,6 +71,9 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
   onChangeSegmentLayout,
   onTrimChange,
   onExportVideo,
+  hasVoiceIsolation = false,
+  voiceIsolationMode = 'natural',
+  onChangeVoiceIsolationMode,
   onDiscardAndNewRecording,
 }) => {
   const safeDuration = Math.max(0.5, duration);
@@ -167,6 +175,41 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
 
         {/* Export & New Recording Controls */}
         <div className="flex items-center gap-2">
+          {hasVoiceIsolation && onChangeVoiceIsolationMode && (
+            <div
+              className="flex items-center gap-1 bg-zinc-950/90 border border-zinc-800 px-2 py-1 rounded-xl"
+              title="Voice Isolation: Off (raw), Natural (90 Hz rumble cut + 68% RNNoise), Max (100% RNNoise)"
+            >
+              <AudioLines className="w-3.5 h-3.5 text-emerald-400 mr-0.5 shrink-0" />
+              {(
+                [
+                  { id: 'off', label: 'Off' },
+                  { id: 'natural', label: 'Natural' },
+                  { id: 'max', label: 'Max' },
+                ] as { id: VoiceIsolationMode; label: string }[]
+              ).map((opt) => {
+                const isSelected = voiceIsolationMode === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    disabled={isExporting}
+                    onClick={() => onChangeVoiceIsolationMode(opt.id)}
+                    className={`px-2 py-0.5 rounded-lg text-[11px] font-medium transition cursor-pointer disabled:opacity-50 ${
+                      isSelected
+                        ? opt.id === 'off'
+                          ? 'bg-zinc-700 text-white shadow-sm'
+                          : 'bg-emerald-600/80 text-white shadow-sm'
+                        : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/60'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           <button
             type="button"
             disabled={isExporting}

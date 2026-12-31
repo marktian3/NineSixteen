@@ -14,6 +14,7 @@ import { TimelineEditor } from './components/TimelineEditor';
 import { createDemoStreams, DemoStreamsController } from './demoStreams';
 import { IS_DEBUG_TELEMETRY, RecordingTelemetrySession } from './telemetry';
 import { WebCodecsDualPlayer, WebCodecsRecorderSession } from './webcodecsEngine';
+import { VoiceIsolationMode } from './audioCleanup';
 import {
   AlertCircle,
   Camera,
@@ -82,6 +83,8 @@ export function App() {
   const [debugStatus, setDebugStatus] = useState<string | null>(
     IS_DEBUG_TELEMETRY ? 'Ready' : null
   );
+  const [voiceIsolationMode, setVoiceIsolationMode] = useState<VoiceIsolationMode>('natural');
+  const [hasVoiceIsolation, setHasVoiceIsolation] = useState(false);
 
   // Interactive canvas drag state (bubble move or split ratio drag)
   const canvasDragRef = useRef<{
@@ -762,13 +765,23 @@ export function App() {
     recorderSessionRef.current = null;
 
     try {
-      const { screenBlob, camBlob, audioBuffer, durationSec } = await session.stop();
+      const {
+        screenBlob,
+        camBlob,
+        audioBuffer,
+        naturalAudioBuffer,
+        maxAudioBuffer,
+        durationSec,
+      } = await session.stop();
       const telemetry = telemetryRef.current;
 
       const player = await WebCodecsDualPlayer.create({
         screenBlob,
         camBlob,
         audioBuffer,
+        naturalAudioBuffer,
+        maxAudioBuffer,
+        voiceIsolationMode,
         telemetry,
         onTimeUpdate: (t) => setCurrentTime(t),
         onPlaybackEnded: (resetTo) => {
@@ -778,6 +791,7 @@ export function App() {
       });
 
       editPlayerRef.current = player;
+      setHasVoiceIsolation(player.hasVoiceIsolation());
       const finalDuration = Math.max(0.8, player.getDuration() || durationSec);
       const finalSegments = recordedSegmentsLogRef.current.map((s, idx, arr) =>
         idx === arr.length - 1 ? { ...s, endTime: finalDuration } : s
@@ -1399,9 +1413,16 @@ export function App() {
             editPlayerRef.current?.setTrimBounds(s, e);
           }}
           onExportVideo={handleExportEditedVideo}
+          hasVoiceIsolation={hasVoiceIsolation}
+          voiceIsolationMode={voiceIsolationMode}
+          onChangeVoiceIsolationMode={(nextMode) => {
+            setVoiceIsolationMode(nextMode);
+            editPlayerRef.current?.setVoiceIsolationMode(nextMode);
+          }}
           onDiscardAndNewRecording={() => {
             editPlayerRef.current?.dispose();
             editPlayerRef.current = null;
+            setHasVoiceIsolation(false);
             setIsPlaying(false);
             setMode('live');
           }}

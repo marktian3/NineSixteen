@@ -20,6 +20,7 @@ import {
   WrappedCanvas,
 } from 'mediabunny';
 import { CANVAS_HEIGHT, CANVAS_WIDTH, FrameImageSource, renderCompositeFrame } from './compositor';
+import { processRecordedSpeech, VoiceIsolationMode } from './audioCleanup';
 import { SegmentConfig, TimelineSegment } from './types';
 import { RecordingTelemetrySession } from './telemetry';
 
@@ -97,6 +98,8 @@ export interface RecordedTracksResult {
   screenBlob: Blob | null;
   camBlob: Blob | null;
   audioBuffer: AudioBuffer | null;
+  naturalAudioBuffer: AudioBuffer | null;
+  maxAudioBuffer: AudioBuffer | null;
   durationSec: number;
 }
 
@@ -241,7 +244,13 @@ class LiveMicAudioRecorder {
     return Math.max(0, this.audioCtx.currentTime - this.startCtxTime);
   }
 
-  async stop(telemetry: RecordingTelemetrySession | null): Promise<AudioBuffer | null> {
+  async stop(
+    telemetry: RecordingTelemetrySession | null
+  ): Promise<{
+    rawBuffer: AudioBuffer;
+    naturalBuffer: AudioBuffer | null;
+    maxBuffer: AudioBuffer | null;
+  } | null> {
     if (this.stopped) return null;
     this.stopped = true;
     this.capturing = false;
@@ -290,20 +299,15 @@ class LiveMicAudioRecorder {
       return null;
     }
 
-    const merged = new AudioBuffer({
-      length: this.totalSamples,
-      numberOfChannels: 1,
-      sampleRate,
-    });
-    const dest = merged.getChannelData(0);
+    const rawSamples = new Float32Array(this.totalSamples);
     let offset = 0;
     for (const chunk of this.chunks) {
-      dest.set(chunk, offset);
+      rawSamples.set(chunk, offset);
       offset += chunk.length;
     }
     this.chunks = [];
 
-    const normStats = normalizeMonoSpeechBuffer(dest, sampleRate, this.peakAbs);
+    const processed = await processRecordedSpeech(rawSamples, sampleRate, this.peakAbs);
     const pcmDurationSec = this.totalSamples / sampleRate;
 
     telemetry?.recordLiveAudioCaptureSummary({
@@ -318,82 +322,17 @@ class LiveMicAudioRecorder {
           ? Math.round((finalAudioClockSec - pcmDurationSec) * 1000)
           : null,
       rawPeakLevel: Math.round(this.peakAbs * 10000) / 10000,
-      speechRefPeak: Math.round(normStats.refPeak * 10000) / 10000,
-      appliedGainScalar: Math.round(normStats.appliedGain * 100) / 100,
-      normalizedPeakLevel: Math.round(normStats.normalizedPeak * 10000) / 10000,
+      speechRefPeak: Math.round(processed.rawStats.refPeak * 10000) / 10000,
+      appliedGainScalar: Math.round(processed.rawStats.appliedGain * 100) / 100,
+      normalizedPeakLevel: Math.round(processed.rawStats.normalizedPeak * 10000) / 10000,
     });
 
-    return merged;
+    return {
+      rawBuffer: processed.rawBuffer,
+      naturalBuffer: processed.naturalBuffer,
+      maxBuffer: processed.maxBuffer,
+    };
   }
-}
-
-/**
- * Applies a single constant scalar gain across the recorded mono buffer so speech
- * lands cleanly around -3.5 dBFS (~0.67) regardless of browser or microphone preamp,
- * with a smooth soft-knee ceiling limiter above 0.85 to prevent clipping on transient peaks.
- *
- * Platform note: We intentionally keep `echoCancellation: false, noiseSuppression: false,
- * autoGainControl: false` on `getUserMedia` to prevent WebRTC's dynamic AGC from progressively
- * ducking voice volume over 15-30s. On macOS Firefox, disabling those flags bypasses CoreAudio's
- * `VoiceProcessingIO` +30 dB preamp, exposing the MacBook Pro MEMS mic array's raw ~30 dB
- * hardware pad (~0.0085 normal speech / ~0.016 loud speech vs ~0.35 on Chrome/USB mics).
- * Measuring the 96th-percentile active 50ms window peak handles both raw MEMS levels and hot
- * USB mics with one browser-agnostic formula while ignoring isolated keyboard/desk clicks.
- */
-function normalizeMonoSpeechBuffer(
-  samples: Float32Array,
-  sampleRate: number,
-  rawPeak: number
-): { refPeak: number; appliedGain: number; normalizedPeak: number } {
-  const NOISE_GATE_FLOOR = 0.0022; // ~ -53 dBFS (ignore dead-silent room hiss)
-  const TARGET_PEAK = 0.67; // ~ -3.5 dBFS broadcast vocal target
-  const MAX_GAIN = 60; // ~ +35.5 dB maximum boost ceiling
-  const MIN_GAIN = 0.5;
-
-  const blockSize = Math.max(256, Math.round(sampleRate * 0.05)); // 50ms windows
-  const activeBlockPeaks: number[] = [];
-
-  for (let i = 0; i < samples.length; i += blockSize) {
-    const end = Math.min(samples.length, i + blockSize);
-    let blockMax = 0;
-    for (let j = i; j < end; j++) {
-      const a = Math.abs(samples[j]);
-      if (a > blockMax) blockMax = a;
-    }
-    if (blockMax >= NOISE_GATE_FLOOR) {
-      activeBlockPeaks.push(blockMax);
-    }
-  }
-
-  if (activeBlockPeaks.length === 0) {
-    return { refPeak: rawPeak, appliedGain: 1, normalizedPeak: rawPeak };
-  }
-
-  activeBlockPeaks.sort((a, b) => a - b);
-  const p96Idx = Math.min(
-    activeBlockPeaks.length - 1,
-    Math.floor(activeBlockPeaks.length * 0.96)
-  );
-  const refPeak = activeBlockPeaks[p96Idx];
-  const appliedGain = Math.max(MIN_GAIN, Math.min(MAX_GAIN, TARGET_PEAK / refPeak));
-
-  let normalizedPeak = 0;
-  const KNEE = 0.85;
-  const HEADROOM = 0.13; // Asymptotes smoothly at 0.98
-
-  for (let i = 0; i < samples.length; i++) {
-    let val = samples[i] * appliedGain;
-    const abs = Math.abs(val);
-    if (abs > KNEE) {
-      const sign = val < 0 ? -1 : 1;
-      val = sign * (KNEE + HEADROOM * Math.tanh((abs - KNEE) / HEADROOM));
-    }
-    samples[i] = val;
-    const outAbs = Math.abs(val);
-    if (outAbs > normalizedPeak) normalizedPeak = outAbs;
-  }
-
-  return { refPeak, appliedGain, normalizedPeak };
 }
 
 interface SingleVideoTrackRecorder {
@@ -635,7 +574,14 @@ export class WebCodecsRecorderSession {
 
   async stop(): Promise<RecordedTracksResult> {
     if (this.stopped) {
-      return { screenBlob: null, camBlob: null, audioBuffer: null, durationSec: 0 };
+      return {
+        screenBlob: null,
+        camBlob: null,
+        audioBuffer: null,
+        naturalAudioBuffer: null,
+        maxAudioBuffer: null,
+        durationSec: 0,
+      };
     }
     this.stopped = true;
     this.ticker?.stop();
@@ -652,14 +598,21 @@ export class WebCodecsRecorderSession {
       return new Blob([rec.target.buffer], { type: rec.mimeType });
     };
 
-    const [screenBlob, camBlob, audioBuffer] = await Promise.all([
+    const [screenBlob, camBlob, micResult] = await Promise.all([
       finalizeOne(this.screenRec),
       finalizeOne(this.camRec),
       this.micRec ? this.micRec.stop(this.telemetry) : Promise.resolve(null),
     ]);
     this.micRec = null;
 
-    return { screenBlob, camBlob, audioBuffer, durationSec };
+    return {
+      screenBlob,
+      camBlob,
+      audioBuffer: micResult?.rawBuffer ?? null,
+      naturalAudioBuffer: micResult?.naturalBuffer ?? null,
+      maxAudioBuffer: micResult?.maxBuffer ?? null,
+      durationSec,
+    };
   }
 }
 
@@ -675,7 +628,10 @@ export class WebCodecsDualPlayer {
   private camInput: Input | null = null;
   private screenSink: CanvasSink | null = null;
   private camSink: CanvasSink | null = null;
-  private audioBuffer: AudioBuffer | null = null;
+  private rawAudioBuffer: AudioBuffer | null = null;
+  private naturalAudioBuffer: AudioBuffer | null = null;
+  private maxAudioBuffer: AudioBuffer | null = null;
+  private voiceIsolationMode: VoiceIsolationMode = 'natural';
 
   private screenFrame: FrameImageSource | null = null;
   private camFrame: FrameImageSource | null = null;
@@ -703,17 +659,72 @@ export class WebCodecsDualPlayer {
     screenBlob: Blob | null;
     camBlob: Blob | null;
     audioBuffer: AudioBuffer | null;
+    naturalAudioBuffer?: AudioBuffer | null;
+    maxAudioBuffer?: AudioBuffer | null;
+    voiceIsolationMode?: VoiceIsolationMode;
     telemetry: RecordingTelemetrySession | null;
     onTimeUpdate?: (timeSec: number) => void;
     onPlaybackEnded?: (resetTimeSec: number) => void;
   }): Promise<WebCodecsDualPlayer> {
     const player = new WebCodecsDualPlayer();
-    player.audioBuffer = params.audioBuffer;
+    player.rawAudioBuffer = params.audioBuffer;
+    player.naturalAudioBuffer = params.naturalAudioBuffer ?? null;
+    player.maxAudioBuffer = params.maxAudioBuffer ?? null;
+    player.voiceIsolationMode = params.voiceIsolationMode ?? 'natural';
     player.telemetry = params.telemetry;
     player.onTimeUpdate = params.onTimeUpdate;
     player.onPlaybackEnded = params.onPlaybackEnded;
     await player.init(params.screenBlob, params.camBlob);
     return player;
+  }
+
+  private getActiveAudioBuffer(): AudioBuffer | null {
+    if (this.voiceIsolationMode === 'max' && this.maxAudioBuffer) {
+      return this.maxAudioBuffer;
+    }
+    if (this.voiceIsolationMode === 'natural' && this.naturalAudioBuffer) {
+      return this.naturalAudioBuffer;
+    }
+    return this.rawAudioBuffer;
+  }
+
+  hasAudio(): boolean {
+    return Boolean(this.rawAudioBuffer || this.naturalAudioBuffer || this.maxAudioBuffer);
+  }
+
+  hasVoiceIsolation(): boolean {
+    return Boolean(this.naturalAudioBuffer && this.maxAudioBuffer);
+  }
+
+  setVoiceIsolationMode(mode: VoiceIsolationMode): void {
+    if (this.voiceIsolationMode === mode) return;
+    this.voiceIsolationMode = mode;
+
+    // If currently playing, swap audio buffer live at the current playhead without pausing
+    if (this.playing && this.audioCtx) {
+      const nowMedia = this.getCurrentTime();
+      this.stopScheduledAudio();
+      this.scheduleAudioFrom(nowMedia, this.audioCtx.currentTime);
+    }
+  }
+
+  private scheduleAudioFrom(startMedia: number, startClockSec: number): void {
+    const activeAudio = this.getActiveAudioBuffer();
+    if (!activeAudio || !this.audioCtx || startMedia >= activeAudio.duration) return;
+    const playDur = Math.max(
+      0,
+      Math.min(activeAudio.duration - startMedia, this.trimEndSec - startMedia)
+    );
+    if (playDur <= 0) return;
+
+    const node = this.audioCtx.createBufferSource();
+    node.buffer = activeAudio;
+    node.connect(this.audioCtx.destination);
+    this.activeAudioNodes.add(node);
+    node.onended = () => {
+      this.activeAudioNodes.delete(node);
+    };
+    node.start(startClockSec, startMedia, playDur);
   }
 
   private async init(screenBlob: Blob | null, camBlob: Blob | null) {
@@ -756,7 +767,7 @@ export class WebCodecsDualPlayer {
       }
     }
 
-    const aDur = this.audioBuffer?.duration || 0;
+    const aDur = this.getActiveAudioBuffer()?.duration || 0;
     this.durationSec = Math.max(0.5, sDur, cDur, aDur);
     this.trimEndSec = this.durationSec;
 
@@ -861,7 +872,7 @@ export class WebCodecsDualPlayer {
         ? trimStartSec
         : fromTimeSec;
 
-    if (!this.audioCtx && this.audioBuffer) {
+    if (!this.audioCtx && this.hasAudio()) {
       const Ctx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
@@ -879,22 +890,7 @@ export class WebCodecsDualPlayer {
     this.telemetry?.resetEditPlaybackContinuity();
 
     // Schedule native sample-accurate AudioBuffer playback across [startMedia, trimEndSec]
-    if (this.audioBuffer && this.audioCtx && startMedia < this.audioBuffer.duration) {
-      const playDur = Math.max(
-        0,
-        Math.min(this.audioBuffer.duration - startMedia, trimEndSec - startMedia)
-      );
-      if (playDur > 0) {
-        const node = this.audioCtx.createBufferSource();
-        node.buffer = this.audioBuffer;
-        node.connect(this.audioCtx.destination);
-        this.activeAudioNodes.add(node);
-        node.onended = () => {
-          this.activeAudioNodes.delete(node);
-        };
-        node.start(this.playStartClockSec, startMedia, playDur);
-      }
-    }
+    this.scheduleAudioFrom(startMedia, this.playStartClockSec);
 
     // Master playhead UI sync & trimEnd boundary watcher (20Hz React playhead update)
     this.clockTimer = window.setInterval(() => {
@@ -1053,8 +1049,9 @@ export class WebCodecsDualPlayer {
     output.addVideoTrack(canvasSource, { frameRate: EXPORT_FPS });
 
     let audioBufferSource: AudioBufferSource | null = null;
-    const trimmedAudio = this.audioBuffer
-      ? sliceAudioBufferRange(this.audioBuffer, trimStart, trimEnd)
+    const activeAudio = this.getActiveAudioBuffer();
+    const trimmedAudio = activeAudio
+      ? sliceAudioBufferRange(activeAudio, trimStart, trimEnd)
       : null;
 
     if (trimmedAudio) {
@@ -1179,7 +1176,9 @@ export class WebCodecsDualPlayer {
     this.camInput = null;
     this.screenSink = null;
     this.camSink = null;
-    this.audioBuffer = null;
+    this.rawAudioBuffer = null;
+    this.naturalAudioBuffer = null;
+    this.maxAudioBuffer = null;
     this.screenFrame = null;
     this.camFrame = null;
     if (this.audioCtx) {
