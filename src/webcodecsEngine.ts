@@ -4,10 +4,10 @@ import {
   BlobSource,
   BufferTarget,
   canEncodeAudio,
+  canEncodeVideo,
   CanvasSink,
   CanvasSource,
   getFirstEncodableAudioCodec,
-  getFirstEncodableVideoCodec,
   Input,
   InputDisposedError,
   Mp4OutputFormat,
@@ -47,6 +47,24 @@ async function ensureAacEncoderAvailable(): Promise<void> {
 function toEvenDimension(val: number, fallback: number): number {
   const safe = Number.isFinite(val) && val > 2 ? val : fallback;
   return Math.max(2, Math.floor(safe / 2) * 2);
+}
+
+async function pickEncodableVideoCodec(
+  codecs: VideoCodec[],
+  options: {
+    width: number;
+    height: number;
+    quality: Quality;
+    frameRate: number;
+    latencyMode: 'realtime' | 'quality';
+  }
+): Promise<VideoCodec | null> {
+  for (const codec of codecs) {
+    if (await canEncodeVideo(codec, options)) {
+      return codec;
+    }
+  }
+  return null;
 }
 
 function createWorkerTicker(fps: number, onTick: () => void): { stop: () => void } {
@@ -432,15 +450,13 @@ export class WebCodecsRecorderSession {
     const evenW = toEvenDimension(rawW, kind === 'screen' ? 1920 : 1280);
     const evenH = toEvenDimension(rawH, kind === 'screen' ? 1080 : 720);
 
-    const chosenVideoCodec: VideoCodec | null = await getFirstEncodableVideoCodec(
-      ['avc', 'vp8', 'vp9'],
-      {
-        width: evenW,
-        height: evenH,
-        quality: new Quality({ bitrate }),
-        frameRate: LIVE_RECORD_FPS,
-      }
-    );
+    const chosenVideoCodec = await pickEncodableVideoCodec(['avc', 'vp8', 'vp9'], {
+      width: evenW,
+      height: evenH,
+      quality: new Quality({ bitrate }),
+      frameRate: LIVE_RECORD_FPS,
+      latencyMode: 'realtime',
+    });
 
     if (!chosenVideoCodec) {
       throw new Error(`No supported WebCodecs video encoder found for ${kind} (${evenW}x${evenH}).`);
@@ -992,11 +1008,12 @@ export class WebCodecsDualPlayer {
     const exportDuration = Math.max(0.2, trimEnd - trimStart);
     const totalFrames = Math.max(1, Math.ceil(exportDuration * EXPORT_FPS));
 
-    const videoCodec = await getFirstEncodableVideoCodec(['avc', 'vp9', 'vp8'], {
+    const videoCodec = await pickEncodableVideoCodec(['avc', 'vp9', 'vp8'], {
       width: CANVAS_WIDTH,
       height: CANVAS_HEIGHT,
       quality: new Quality({ bitrate: 10_000_000 }),
       frameRate: EXPORT_FPS,
+      latencyMode: 'quality',
     });
 
     if (!videoCodec) {
