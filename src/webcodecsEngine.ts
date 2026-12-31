@@ -21,6 +21,11 @@ import {
 } from 'mediabunny';
 import { CANVAS_HEIGHT, CANVAS_WIDTH, FrameImageSource, renderCompositeFrame } from './compositor';
 import { processRecordedSpeech, VoiceIsolationMode } from './audioCleanup';
+import {
+  collectTimelineSlices,
+  mapTimelineToSource,
+  TimelineSlice,
+} from './timelineMath';
 import { SegmentConfig, TimelineSegment } from './types';
 import { RecordingTelemetrySession } from './telemetry';
 
@@ -636,6 +641,7 @@ export class WebCodecsDualPlayer {
   private screenFrame: FrameImageSource | null = null;
   private camFrame: FrameImageSource | null = null;
   private durationSec = 0;
+  private segments: TimelineSegment[] = [];
 
   private audioCtx: AudioContext | null = null;
   private activeAudioNodes = new Set<AudioBufferSourceNode>();
@@ -708,23 +714,85 @@ export class WebCodecsDualPlayer {
     }
   }
 
-  private scheduleAudioFrom(startMedia: number, startClockSec: number): void {
+  setSegments(segments: TimelineSegment[]): void {
+    this.segments = segments;
+  }
+
+  private getEditedDuration(): number {
+    if (this.segments.length > 0) {
+      return Math.max(0.2, this.segments[this.segments.length - 1].endTime);
+    }
+    return this.durationSec;
+  }
+
+  private resolveSourceTime(timelineSec: number): number {
+    const mapped = mapTimelineToSource(this.segments, timelineSec);
+    return Math.max(0, Math.min(this.durationSec, mapped ? mapped.sourceTime : timelineSec));
+  }
+
+  private getCoalescedRanges(
+    rangeStart: number,
+    rangeEnd: number
+  ): Array<{
+    timelineStart: number;
+    timelineEnd: number;
+    sourceStart: number;
+    sourceEnd: number;
+  }> {
+    const slices: TimelineSlice[] =
+      this.segments.length > 0
+        ? collectTimelineSlices(this.segments, rangeStart, rangeEnd)
+        : [
+            {
+              segment: null as unknown as TimelineSegment,
+              timelineStart: rangeStart,
+              timelineEnd: rangeEnd,
+              sourceStart: rangeStart,
+              sourceEnd: Math.min(this.durationSec, rangeEnd),
+            },
+          ];
+
+    const merged: Array<{
+      timelineStart: number;
+      timelineEnd: number;
+      sourceStart: number;
+      sourceEnd: number;
+    }> = [];
+    for (const s of slices) {
+      const prev = merged[merged.length - 1];
+      if (prev && Math.abs(prev.sourceEnd - s.sourceStart) < 0.02) {
+        prev.timelineEnd = s.timelineEnd;
+        prev.sourceEnd = s.sourceEnd;
+      } else {
+        merged.push({
+          timelineStart: s.timelineStart,
+          timelineEnd: s.timelineEnd,
+          sourceStart: s.sourceStart,
+          sourceEnd: s.sourceEnd,
+        });
+      }
+    }
+    return merged;
+  }
+
+  private scheduleAudioFrom(startTimelineSec: number, startClockSec: number): void {
     const activeAudio = this.getActiveAudioBuffer();
-    if (!activeAudio || !this.audioCtx || startMedia >= activeAudio.duration) return;
-    const playDur = Math.max(
-      0,
-      Math.min(activeAudio.duration - startMedia, this.trimEndSec - startMedia)
-    );
-    if (playDur <= 0) return;
+    if (!activeAudio || !this.audioCtx) return;
+
+    const ranges = this.getCoalescedRanges(startTimelineSec, this.trimEndSec);
+    if (ranges.length === 0) return;
+
+    const stitched = stitchAudioBufferRanges(activeAudio, ranges);
+    if (!stitched || stitched.duration <= 0) return;
 
     const node = this.audioCtx.createBufferSource();
-    node.buffer = activeAudio;
+    node.buffer = stitched;
     node.connect(this.audioCtx.destination);
     this.activeAudioNodes.add(node);
     node.onended = () => {
       this.activeAudioNodes.delete(node);
     };
-    node.start(startClockSec, startMedia, playDur);
+    node.start(startClockSec, 0, stitched.duration);
   }
 
   private async init(screenBlob: Blob | null, camBlob: Blob | null) {
@@ -791,7 +859,7 @@ export class WebCodecsDualPlayer {
     if (!this.playing) return this.currentMediaTimeSec;
     const nowClock = this.audioCtx ? this.audioCtx.currentTime : performance.now() / 1000;
     return Math.min(
-      this.durationSec,
+      this.getEditedDuration(),
       Math.max(0, this.playStartMediaSec + (nowClock - this.playStartClockSec))
     );
   }
@@ -820,7 +888,7 @@ export class WebCodecsDualPlayer {
 
   async seek(timeSec: number): Promise<void> {
     if (this.disposed) return;
-    const clamped = Math.max(0, Math.min(this.durationSec, timeSec));
+    const clamped = Math.max(0, Math.min(this.getEditedDuration(), timeSec));
     const wasPlaying = this.playing;
 
     if (wasPlaying) {
@@ -829,12 +897,13 @@ export class WebCodecsDualPlayer {
 
     this.currentMediaTimeSec = clamped;
     const myGen = ++this.seekGen;
+    const sourceTime = this.resolveSourceTime(clamped);
 
     const decodeAt = async (kind: 'screen' | 'cam', sink: CanvasSink | null) => {
       if (!sink) return null;
       const t0 = performance.now();
       try {
-        const wrapped = await sink.getCanvas(clamped);
+        const wrapped = await sink.getCanvas(sourceTime);
         this.telemetry?.recordEditSeekLatency(kind, performance.now() - t0);
         return wrapped;
       } catch (err) {
@@ -920,39 +989,46 @@ export class WebCodecsDualPlayer {
   private async pumpVideo(
     kind: 'screen' | 'cam',
     sink: CanvasSink,
-    startMediaSec: number,
-    endMediaSec: number,
+    startTimelineSec: number,
+    endTimelineSec: number,
     sessionId: number
   ) {
+    const ranges = this.getCoalescedRanges(startTimelineSec, endTimelineSec);
     try {
-      for await (const wrapped of sink.canvases(startMediaSec, endMediaSec)) {
+      for (const range of ranges) {
         if (this.disposed || !this.playing || sessionId !== this.playSessionId) {
           break;
         }
-
-        const nowMedia = this.getCurrentTime();
-        const leadSec = wrapped.timestamp - nowMedia;
-
-        // If decoder fell >100ms behind the hardware audio clock, skip stale frame to stay locked in sync
-        if (leadSec < -0.1) {
-          continue;
-        }
-
-        if (leadSec > 0.005) {
-          await new Promise<void>((resolve) => {
-            window.setTimeout(resolve, leadSec * 1000);
-          });
+        for await (const wrapped of sink.canvases(range.sourceStart, range.sourceEnd)) {
           if (this.disposed || !this.playing || sessionId !== this.playSessionId) {
-            break;
+            return;
           }
-        }
 
-        if (kind === 'screen') {
-          this.screenFrame = wrapped.canvas;
-        } else {
-          this.camFrame = wrapped.canvas;
+          const frameTimelineSec = range.timelineStart + (wrapped.timestamp - range.sourceStart);
+          const nowMedia = this.getCurrentTime();
+          const leadSec = frameTimelineSec - nowMedia;
+
+          // If decoder fell >100ms behind the hardware audio clock, skip stale frame to stay locked in sync
+          if (leadSec < -0.1) {
+            continue;
+          }
+
+          if (leadSec > 0.005) {
+            await new Promise<void>((resolve) => {
+              window.setTimeout(resolve, leadSec * 1000);
+            });
+            if (this.disposed || !this.playing || sessionId !== this.playSessionId) {
+              return;
+            }
+          }
+
+          if (kind === 'screen') {
+            this.screenFrame = wrapped.canvas;
+          } else {
+            this.camFrame = wrapped.canvas;
+          }
+          this.telemetry?.recordWebCodecsPlaybackFrame(kind, frameTimelineSec);
         }
-        this.telemetry?.recordWebCodecsPlaybackFrame(kind, wrapped.timestamp);
       }
     } catch (err) {
       if (!(err instanceof InputDisposedError)) {
@@ -1050,8 +1126,12 @@ export class WebCodecsDualPlayer {
 
     let audioBufferSource: AudioBufferSource | null = null;
     const activeAudio = this.getActiveAudioBuffer();
+    const prevSegments = this.segments;
+    this.segments = segments;
+    const exportRanges = this.getCoalescedRanges(trimStart, trimEnd);
+    this.segments = prevSegments;
     const trimmedAudio = activeAudio
-      ? sliceAudioBufferRange(activeAudio, trimStart, trimEnd)
+      ? stitchAudioBufferRanges(activeAudio, exportRanges)
       : null;
 
     if (trimmedAudio) {
@@ -1082,10 +1162,14 @@ export class WebCodecsDualPlayer {
 
     await output.start();
 
-    // Monotonic source timestamps for exact 30fps sampling
+    // Monotonic source timestamps for exact 30fps sampling (skips ripple-deleted gaps seamlessly)
     const srcTimestamps = new Float64Array(totalFrames);
+    const frameConfigs: SegmentConfig[] = new Array(totalFrames);
     for (let i = 0; i < totalFrames; i++) {
-      srcTimestamps[i] = Math.min(this.durationSec, trimStart + i / EXPORT_FPS);
+      const timelineTime = trimStart + i / EXPORT_FPS;
+      const mapped = mapTimelineToSource(segments, timelineTime);
+      srcTimestamps[i] = Math.min(this.durationSec, mapped ? mapped.sourceTime : timelineTime);
+      frameConfigs[i] = mapped ? mapped.segment.config : fallbackConfig;
     }
 
     const screenIter = this.screenSink
@@ -1106,7 +1190,6 @@ export class WebCodecsDualPlayer {
     })();
 
     for (let i = 0; i < totalFrames; i++) {
-      const srcTime = srcTimestamps[i];
       const outTime = i * frameDur;
 
       const [sStep, cStep] = await Promise.all([
@@ -1117,17 +1200,13 @@ export class WebCodecsDualPlayer {
       const sCanvas = sStep.value ? sStep.value.canvas : this.screenFrame;
       const cCanvas = cStep.value ? cStep.value.canvas : this.camFrame;
 
-      const activeSeg =
-        segments.find((s) => srcTime >= s.startTime && srcTime <= s.endTime) ||
-        segments[segments.length - 1] || { config: fallbackConfig };
-
       renderCompositeFrame(
         renderCtx,
         CANVAS_WIDTH,
         CANVAS_HEIGHT,
         sCanvas,
         cCanvas,
-        activeSeg.config
+        frameConfigs[i]
       );
 
       await canvasSource.add(outTime, frameDur);
@@ -1188,33 +1267,72 @@ export class WebCodecsDualPlayer {
   }
 }
 
-function sliceAudioBufferRange(
+function stitchAudioBufferRanges(
   buffer: AudioBuffer,
-  startSec: number,
-  endSec: number
+  ranges: Array<{ sourceStart: number; sourceEnd: number }>
 ): AudioBuffer | null {
   const sampleRate = buffer.sampleRate;
   const channels = buffer.numberOfChannels;
-  const startSample = Math.max(0, Math.min(buffer.length, Math.round(startSec * sampleRate)));
-  const endSample = Math.max(
-    startSample,
-    Math.min(buffer.length, Math.round(endSec * sampleRate))
-  );
-  const frameLength = endSample - startSample;
-  if (frameLength <= 0) return null;
 
-  if (startSample === 0 && endSample === buffer.length) {
+  const sampleRanges: Array<{ start: number; end: number }> = [];
+  let totalFrames = 0;
+  for (const r of ranges) {
+    const start = Math.max(0, Math.min(buffer.length, Math.round(r.sourceStart * sampleRate)));
+    const end = Math.max(start, Math.min(buffer.length, Math.round(r.sourceEnd * sampleRate)));
+    if (end > start) {
+      sampleRanges.push({ start, end });
+      totalFrames += end - start;
+    }
+  }
+
+  if (totalFrames <= 0) return null;
+
+  if (
+    sampleRanges.length === 1 &&
+    sampleRanges[0].start === 0 &&
+    sampleRanges[0].end === buffer.length
+  ) {
     return buffer;
   }
 
-  const trimmed = new AudioBuffer({
-    length: frameLength,
+  const stitched = new AudioBuffer({
+    length: totalFrames,
     numberOfChannels: channels,
     sampleRate,
   });
+
+  // 5ms fade at cut edges eliminates audible clicks at ripple-delete splices
+  const fadeSamples = Math.max(1, Math.round(sampleRate * 0.005));
+
   for (let ch = 0; ch < channels; ch++) {
-    const channelData = buffer.getChannelData(ch).subarray(startSample, endSample);
-    trimmed.copyToChannel(channelData, ch, 0);
+    const src = buffer.getChannelData(ch);
+    const dst = stitched.getChannelData(ch);
+    let writeOffset = 0;
+
+    for (let rIdx = 0; rIdx < sampleRanges.length; rIdx++) {
+      const { start, end } = sampleRanges[rIdx];
+      const len = end - start;
+      dst.set(src.subarray(start, end), writeOffset);
+
+      const isAfterCut = rIdx > 0;
+      const isBeforeCut = rIdx < sampleRanges.length - 1;
+      const fadeLen = Math.min(fadeSamples, Math.floor(len / 2));
+
+      if (isAfterCut && fadeLen > 0) {
+        for (let i = 0; i < fadeLen; i++) {
+          dst[writeOffset + i] *= i / fadeLen;
+        }
+      }
+      if (isBeforeCut && fadeLen > 0) {
+        const tailStart = writeOffset + len - fadeLen;
+        for (let i = 0; i < fadeLen; i++) {
+          dst[tailStart + i] *= 1 - i / fadeLen;
+        }
+      }
+
+      writeOffset += len;
+    }
   }
-  return trimmed;
+
+  return stitched;
 }

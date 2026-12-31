@@ -16,6 +16,10 @@ import { IS_DEBUG_TELEMETRY, RecordingTelemetrySession } from './telemetry';
 import { WebCodecsDualPlayer, WebCodecsRecorderSession } from './webcodecsEngine';
 import { VoiceIsolationMode } from './audioCleanup';
 import {
+  areSegmentsContiguousInSource,
+  packTimelineSegments,
+} from './timelineMath';
+import {
   AlertCircle,
   Camera,
   CircleDot,
@@ -85,6 +89,22 @@ export function App() {
   );
   const [voiceIsolationMode, setVoiceIsolationMode] = useState<VoiceIsolationMode>('natural');
   const [hasVoiceIsolation, setHasVoiceIsolation] = useState(false);
+  const [undoStack, setUndoStack] = useState<
+    Array<{
+      segments: TimelineSegment[];
+      trimStart: number;
+      trimEnd: number;
+      selectedSegmentId: string | null;
+    }>
+  >([]);
+  const [redoStack, setRedoStack] = useState<
+    Array<{
+      segments: TimelineSegment[];
+      trimStart: number;
+      trimEnd: number;
+      selectedSegmentId: string | null;
+    }>
+  >([]);
 
   // Interactive canvas drag state (bubble move or split ratio drag)
   const canvasDragRef = useRef<{
@@ -133,10 +153,13 @@ export function App() {
             const last = log[log.length - 1];
             if (last.config.layout !== next.layout && elapsed - last.startTime > 0.4) {
               last.endTime = elapsed;
+              last.sourceEnd = elapsed;
               log.push({
                 id: `seg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
                 startTime: elapsed,
                 endTime: elapsed + 0.1,
+                sourceStart: elapsed,
+                sourceEnd: elapsed + 0.1,
                 config: structuredClone(next),
               });
             } else {
@@ -718,6 +741,8 @@ export function App() {
           id: `seg-${Date.now()}`,
           startTime: 0,
           endTime: 0,
+          sourceStart: 0,
+          sourceEnd: 0,
           config: structuredClone(liveConfig),
         },
       ];
@@ -793,13 +818,20 @@ export function App() {
       editPlayerRef.current = player;
       setHasVoiceIsolation(player.hasVoiceIsolation());
       const finalDuration = Math.max(0.8, player.getDuration() || durationSec);
-      const finalSegments = recordedSegmentsLogRef.current.map((s, idx, arr) =>
-        idx === arr.length - 1 ? { ...s, endTime: finalDuration } : s
+      const rawSegments = recordedSegmentsLogRef.current.map((s, idx, arr) =>
+        idx === arr.length - 1
+          ? { ...s, endTime: finalDuration, sourceEnd: finalDuration }
+          : s
       );
+      const { segments: finalSegments, duration: packedDuration } =
+        packTimelineSegments(rawSegments);
+      player.setSegments(finalSegments);
 
-      setDuration(finalDuration);
+      setUndoStack([]);
+      setRedoStack([]);
+      setDuration(packedDuration);
       setTrimStart(0);
-      setTrimEnd(finalDuration);
+      setTrimEnd(packedDuration);
       setCurrentTime(0);
       setSegments(finalSegments);
       setSelectedSegmentId(finalSegments[0]?.id || null);
@@ -841,47 +873,162 @@ export function App() {
     }
   }, [mode, isPlaying, currentTime, trimStart, trimEnd]);
 
+  const pushUndoSnapshot = useCallback(() => {
+    setUndoStack((prev) => [
+      ...prev.slice(-49),
+      {
+        segments: structuredClone(segments),
+        trimStart,
+        trimEnd,
+        selectedSegmentId,
+      },
+    ]);
+    setRedoStack([]);
+  }, [segments, trimStart, trimEnd, selectedSegmentId]);
+
+  const applyEditedSegments = useCallback(
+    (
+      nextRawSegments: TimelineSegment[],
+      nextSelectedId: string | null,
+      seekTargetSec?: number,
+      explicitTrim?: { start: number; end: number }
+    ) => {
+      const { segments: packed, duration: nextDur } = packTimelineSegments(nextRawSegments);
+      const wasTrimmedToEnd = Math.abs(trimEnd - duration) < 0.08;
+      const nextTrimStart = explicitTrim
+        ? Math.max(0, Math.min(nextDur - 0.1, explicitTrim.start))
+        : Math.max(0, Math.min(nextDur - 0.1, trimStart));
+      const nextTrimEnd = explicitTrim
+        ? Math.max(nextTrimStart + 0.1, Math.min(nextDur, explicitTrim.end))
+        : wasTrimmedToEnd
+          ? nextDur
+          : Math.max(nextTrimStart + 0.1, Math.min(nextDur, trimEnd));
+
+      if (isPlaying) {
+        editPlayerRef.current?.pause();
+        setIsPlaying(false);
+      }
+
+      editPlayerRef.current?.setSegments(packed);
+      editPlayerRef.current?.setTrimBounds(nextTrimStart, nextTrimEnd);
+
+      const nextPlayhead = Math.max(
+        0,
+        Math.min(nextDur, seekTargetSec !== undefined ? seekTargetSec : currentTime)
+      );
+
+      setSegments(packed);
+      setDuration(nextDur);
+      setTrimStart(nextTrimStart);
+      setTrimEnd(nextTrimEnd);
+      setSelectedSegmentId(nextSelectedId);
+      setCurrentTime(nextPlayhead);
+      void editPlayerRef.current?.seek(nextPlayhead);
+    },
+    [trimStart, trimEnd, duration, isPlaying, currentTime]
+  );
+
   // Split segment at current playhead (Post-recording non-destructive edit)
   const handleSplitAtPlayhead = useCallback(() => {
     if (mode !== 'edit') return;
     const splitTime = currentTime;
-    setSegments((prev) => {
-      const idx = prev.findIndex(
-        (s) => splitTime > s.startTime + 0.2 && splitTime < s.endTime - 0.2
-      );
-      if (idx === -1) return prev;
-      const target = prev[idx];
-      const firstHalf: TimelineSegment = {
-        ...target,
-        endTime: splitTime,
-      };
-      const secondHalf: TimelineSegment = {
-        id: `seg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        startTime: splitTime,
-        endTime: target.endTime,
-        config: structuredClone(target.config),
-      };
-      setSelectedSegmentId(secondHalf.id);
-      const next = [...prev];
-      next.splice(idx, 1, firstHalf, secondHalf);
-      return next;
-    });
-  }, [mode, currentTime]);
+    const idx = segments.findIndex(
+      (s) => splitTime > s.startTime + 0.2 && splitTime < s.endTime - 0.2
+    );
+    if (idx === -1) return;
 
-  const handleDeleteSegmentSplit = useCallback((segmentId: string) => {
-    setSegments((prev) => {
-      const idx = prev.findIndex((s) => s.id === segmentId);
-      if (idx <= 0) return prev;
+    pushUndoSnapshot();
+    const target = segments[idx];
+    const splitSourceTime = target.sourceStart + (splitTime - target.startTime);
+    const firstHalf: TimelineSegment = {
+      ...target,
+      endTime: splitTime,
+      sourceEnd: splitSourceTime,
+    };
+    const secondHalf: TimelineSegment = {
+      id: `seg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      startTime: splitTime,
+      endTime: target.endTime,
+      sourceStart: splitSourceTime,
+      sourceEnd: target.sourceEnd,
+      config: structuredClone(target.config),
+    };
+    const next = [...segments];
+    next.splice(idx, 1, firstHalf, secondHalf);
+    applyEditedSegments(next, secondHalf.id, splitTime);
+  }, [mode, currentTime, segments, pushUndoSnapshot, applyEditedSegments]);
+
+  const handleDeleteSegment = useCallback(
+    (segmentId: string) => {
+      if (mode !== 'edit' || segments.length <= 1) return;
+      const idx = segments.findIndex((s) => s.id === segmentId);
+      if (idx === -1) return;
+
+      pushUndoSnapshot();
+      const deletedStart = segments[idx].startTime;
+      const next = segments.filter((s) => s.id !== segmentId);
+      const nextSelected = next[Math.min(idx, next.length - 1)]?.id ?? null;
+      applyEditedSegments(next, nextSelected, deletedStart);
+    },
+    [mode, segments, pushUndoSnapshot, applyEditedSegments]
+  );
+
+  const handleDeleteSegmentSplit = useCallback(
+    (segmentId: string) => {
+      const idx = segments.findIndex((s) => s.id === segmentId);
+      if (idx <= 0) return;
+      if (!areSegmentsContiguousInSource(segments[idx - 1], segments[idx])) return;
+
+      pushUndoSnapshot();
       const mergedPrev: TimelineSegment = {
-        ...prev[idx - 1],
-        endTime: prev[idx].endTime,
+        ...segments[idx - 1],
+        endTime: segments[idx].endTime,
+        sourceEnd: segments[idx].sourceEnd,
       };
-      const next = [...prev];
+      const next = [...segments];
       next.splice(idx - 1, 2, mergedPrev);
-      setSelectedSegmentId(mergedPrev.id);
-      return next;
+      applyEditedSegments(next, mergedPrev.id);
+    },
+    [segments, pushUndoSnapshot, applyEditedSegments]
+  );
+
+  const handleUndo = useCallback(() => {
+    if (mode !== 'edit' || undoStack.length === 0) return;
+    const prevSnap = undoStack[undoStack.length - 1];
+    setUndoStack((s) => s.slice(0, -1));
+    setRedoStack((r) => [
+      ...r.slice(-49),
+      {
+        segments: structuredClone(segments),
+        trimStart,
+        trimEnd,
+        selectedSegmentId,
+      },
+    ]);
+    applyEditedSegments(prevSnap.segments, prevSnap.selectedSegmentId, undefined, {
+      start: prevSnap.trimStart,
+      end: prevSnap.trimEnd,
     });
-  }, []);
+  }, [mode, undoStack, segments, trimStart, trimEnd, selectedSegmentId, applyEditedSegments]);
+
+  const handleRedo = useCallback(() => {
+    if (mode !== 'edit' || redoStack.length === 0) return;
+    const nextSnap = redoStack[redoStack.length - 1];
+    setRedoStack((r) => r.slice(0, -1));
+    setUndoStack((u) => [
+      ...u.slice(-49),
+      {
+        segments: structuredClone(segments),
+        trimStart,
+        trimEnd,
+        selectedSegmentId,
+      },
+    ]);
+    applyEditedSegments(nextSnap.segments, nextSnap.selectedSegmentId, undefined, {
+      start: nextSnap.trimStart,
+      end: nextSnap.trimEnd,
+    });
+  }, [mode, redoStack, segments, trimStart, trimEnd, selectedSegmentId, applyEditedSegments]);
 
   // Deterministic Offline Frame-by-Frame Export via WebCodecs (1080x1920 @ 30fps -> MP4)
   const handleExportEditedVideo = async () => {
@@ -925,6 +1072,21 @@ export function App() {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
         return;
       }
+      const isMod = e.metaKey || e.ctrlKey;
+      if (isMod && e.key.toLowerCase() === 'z' && mode === 'edit') {
+        e.preventDefault();
+        if (e.shiftKey) {
+          handleRedo();
+        } else {
+          handleUndo();
+        }
+        return;
+      }
+      if (isMod && e.key.toLowerCase() === 'y' && mode === 'edit') {
+        e.preventDefault();
+        handleRedo();
+        return;
+      }
       if (e.key === '1') {
         updateConfig((c) => ({ ...c, layout: 'split-top-cam' }));
       } else if (e.key === '2') {
@@ -935,11 +1097,26 @@ export function App() {
       } else if ((e.key === 's' || e.key === 'S') && mode === 'edit') {
         e.preventDefault();
         handleSplitAtPlayhead();
+      } else if ((e.key === 'Backspace' || e.key === 'Delete') && mode === 'edit') {
+        if (activeEditSegment && segments.length > 1) {
+          e.preventDefault();
+          handleDeleteSegment(activeEditSegment.id);
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [mode, updateConfig, handleTogglePlay, handleSplitAtPlayhead]);
+  }, [
+    mode,
+    updateConfig,
+    handleTogglePlay,
+    handleSplitAtPlayhead,
+    handleDeleteSegment,
+    handleUndo,
+    handleRedo,
+    activeEditSegment,
+    segments.length,
+  ]);
 
   // Direct 9:16 Canvas Interaction
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -1389,7 +1566,12 @@ export function App() {
           onSeek={handleSeek}
           onTogglePlay={handleTogglePlay}
           onSplitAtPlayhead={handleSplitAtPlayhead}
+          onDeleteSegment={handleDeleteSegment}
           onDeleteSegmentSplit={handleDeleteSegmentSplit}
+          canUndo={undoStack.length > 0}
+          canRedo={redoStack.length > 0}
+          onUndo={handleUndo}
+          onRedo={handleRedo}
           onSelectSegment={(id) => setSelectedSegmentId(id)}
           onTrimChange={(s, e) => {
             setTrimStart(s);
@@ -1407,6 +1589,8 @@ export function App() {
             editPlayerRef.current?.dispose();
             editPlayerRef.current = null;
             setHasVoiceIsolation(false);
+            setUndoStack([]);
+            setRedoStack([]);
             setIsPlaying(false);
             setMode('live');
           }}

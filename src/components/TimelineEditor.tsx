@@ -1,6 +1,7 @@
 import React, { useMemo } from 'react';
 import { LAYOUT_META, LayoutPreset, TimelineSegment } from '../types';
 import { VoiceIsolationMode } from '../audioCleanup';
+import { areSegmentsContiguousInSource } from '../timelineMath';
 import {
   AudioLines,
   Download,
@@ -9,8 +10,11 @@ import {
   Merge,
   Pause,
   Play,
+  Redo2,
   RotateCcw,
   Scissors,
+  Trash2,
+  Undo2,
 } from 'lucide-react';
 
 interface TimelineEditorProps {
@@ -26,7 +30,12 @@ interface TimelineEditorProps {
   onSeek: (time: number) => void;
   onTogglePlay: () => void;
   onSplitAtPlayhead: () => void;
+  onDeleteSegment: (segmentId: string) => void;
   onDeleteSegmentSplit: (segmentId: string) => void;
+  canUndo: boolean;
+  canRedo: boolean;
+  onUndo: () => void;
+  onRedo: () => void;
   onSelectSegment: (segmentId: string) => void;
   onTrimChange: (start: number, end: number) => void;
   onExportVideo: () => void;
@@ -64,7 +73,12 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
   onSeek,
   onTogglePlay,
   onSplitAtPlayhead,
+  onDeleteSegment,
   onDeleteSegmentSplit,
+  canUndo,
+  canRedo,
+  onUndo,
+  onRedo,
   onSelectSegment,
   onTrimChange,
   onExportVideo,
@@ -82,6 +96,13 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
       segments[0]
     );
   }, [segments, selectedSegmentId, currentTime]);
+
+  const canMergeLeft = useMemo(() => {
+    if (!activeSegment || segments.length <= 1) return false;
+    const idx = segments.findIndex((s) => s.id === activeSegment.id);
+    if (idx <= 0) return false;
+    return areSegmentsContiguousInSource(segments[idx - 1], activeSegment);
+  }, [segments, activeSegment]);
 
   const handleTrackClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (isExporting) return;
@@ -118,8 +139,8 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
             type="button"
             disabled={isExporting}
             onClick={onSplitAtPlayhead}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-xs font-medium text-zinc-100 border border-zinc-700 transition"
-            title="Split segment at playhead so you can switch layout/crop here (Shortcut: S)"
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-xs font-medium text-zinc-100 border border-zinc-700 transition cursor-pointer"
+            title="Split segment at playhead so you can switch layout/crop or delete a chunk (Shortcut: S)"
           >
             <Scissors className="w-3.5 h-3.5 text-violet-400" />
             <span>Split</span>
@@ -128,18 +149,56 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
             </kbd>
           </button>
 
-          {segments.length > 1 && activeSegment && segments[0].id !== activeSegment.id && (
+          {segments.length > 1 && activeSegment && (
             <button
               type="button"
               disabled={isExporting}
-              onClick={()=>{ onDeleteSegmentSplit(activeSegment.id) }}
-              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-zinc-800/70 hover:bg-zinc-800 text-xs text-zinc-300 border border-zinc-700/60 transition"
+              onClick={() => onDeleteSegment(activeSegment.id)}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-zinc-800/80 hover:bg-rose-950/80 hover:border-rose-700/70 hover:text-rose-200 disabled:opacity-40 text-xs font-medium text-zinc-300 border border-zinc-700/70 transition cursor-pointer"
+              title="Ripple-delete the selected chunk (Shortcut: Backspace / Delete)"
+            >
+              <Trash2 className="w-3.5 h-3.5 text-rose-400" />
+              <span>Delete</span>
+            </button>
+          )}
+
+          {canMergeLeft && activeSegment && (
+            <button
+              type="button"
+              disabled={isExporting}
+              onClick={() => {
+                onDeleteSegmentSplit(activeSegment.id);
+              }}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-zinc-800/70 hover:bg-zinc-800 text-xs text-zinc-300 border border-zinc-700/60 transition cursor-pointer"
               title="Merge this segment back into the previous segment"
             >
               <Merge className="w-3.5 h-3.5 text-amber-400" />
               <span>Merge Left</span>
             </button>
           )}
+
+          <div className="h-5 w-px bg-zinc-800 mx-0.5" />
+
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              disabled={isExporting || !canUndo}
+              onClick={onUndo}
+              title="Undo (⌘Z)"
+              className="p-1.5 rounded-lg bg-zinc-800/70 hover:bg-zinc-700 disabled:opacity-30 text-zinc-300 hover:text-white border border-zinc-700/60 transition cursor-pointer disabled:cursor-not-allowed"
+            >
+              <Undo2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              disabled={isExporting || !canRedo}
+              onClick={onRedo}
+              title="Redo (⇧⌘Z)"
+              className="p-1.5 rounded-lg bg-zinc-800/70 hover:bg-zinc-700 disabled:opacity-30 text-zinc-300 hover:text-white border border-zinc-700/60 transition cursor-pointer disabled:cursor-not-allowed"
+            >
+              <Redo2 className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
 
         {/* Export & New Recording Controls */}

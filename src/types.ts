@@ -42,8 +42,12 @@ export interface SegmentConfig {
 
 export interface TimelineSegment {
   id: string;
+  /** Position in edited timeline coordinates (0..editedDuration) */
   startTime: number;
   endTime: number;
+  /** Corresponding range in the original recorded source media */
+  sourceStart: number;
+  sourceEnd: number;
   config: SegmentConfig;
 }
 
