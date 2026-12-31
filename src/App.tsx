@@ -1391,22 +1391,6 @@ export function App() {
           onSplitAtPlayhead={handleSplitAtPlayhead}
           onDeleteSegmentSplit={handleDeleteSegmentSplit}
           onSelectSegment={(id) => setSelectedSegmentId(id)}
-          onChangeSegmentLayout={(segmentId, layout) => {
-            setSelectedSegmentId(segmentId);
-            setSegments((prev) =>
-              prev.map((s) =>
-                s.id === segmentId
-                  ? {
-                      ...s,
-                      config: {
-                        ...s.config,
-                        layout,
-                      },
-                    }
-                  : s
-              )
-            );
-          }}
           onTrimChange={(s, e) => {
             setTrimStart(s);
             setTrimEnd(e);

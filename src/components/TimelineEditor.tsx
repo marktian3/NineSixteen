@@ -11,7 +11,6 @@ import {
   Play,
   RotateCcw,
   Scissors,
-  Sparkles,
 } from 'lucide-react';
 
 interface TimelineEditorProps {
@@ -29,7 +28,6 @@ interface TimelineEditorProps {
   onSplitAtPlayhead: () => void;
   onDeleteSegmentSplit: (segmentId: string) => void;
   onSelectSegment: (segmentId: string) => void;
-  onChangeSegmentLayout: (segmentId: string, layout: LayoutPreset) => void;
   onTrimChange: (start: number, end: number) => void;
   onExportVideo: () => void;
   hasVoiceIsolation?: boolean;
@@ -68,7 +66,6 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
   onSplitAtPlayhead,
   onDeleteSegmentSplit,
   onSelectSegment,
-  onChangeSegmentLayout,
   onTrimChange,
   onExportVideo,
   hasVoiceIsolation = false,
@@ -144,34 +141,6 @@ export const TimelineEditor: React.FC<TimelineEditorProps> = ({
             </button>
           )}
         </div>
-
-        {/* Selected Segment Quick Layout Switcher */}
-        {activeSegment && (
-          <div className="flex items-center gap-1.5 bg-zinc-950/90 border border-zinc-800 px-2.5 py-1 rounded-xl">
-            <Sparkles className="w-3.5 h-3.5 text-violet-400 mr-1" />
-            <span className="text-[11px] text-zinc-400 mr-1">
-              Segment ({formatTime(activeSegment.startTime)}–{formatTime(activeSegment.endTime)}):
-            </span>
-            {(['split-top-cam', 'circle-bubble'] as LayoutPreset[]).map((preset) => {
-              const isSelected = activeSegment.config.layout === preset;
-              return (
-                <button
-                  key={preset}
-                  type="button"
-                  disabled={isExporting}
-                  onClick={() => onChangeSegmentLayout(activeSegment.id, preset)}
-                  className={`px-2.5 py-1 rounded-lg text-xs font-medium transition cursor-pointer ${
-                    isSelected
-                      ? 'bg-violet-600 text-white shadow-sm'
-                      : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/60'
-                  }`}
-                >
-                  {LAYOUT_META[preset].title}
-                </button>
-              );
-            })}
-          </div>
-        )}
 
         {/* Export & New Recording Controls */}
         <div className="flex items-center gap-2">
